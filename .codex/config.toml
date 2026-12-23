@@ -1,0 +1,5 @@
+# UE 5.9's built-in editor server. Keep the editor and this URL on loopback.
+[mcp_servers.unreal-mcp]
+url = "http://127.0.0.1:8000/mcp"
+startup_timeout_sec = 15
+tool_timeout_sec = 180

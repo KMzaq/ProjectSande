@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+if command -v cygpath >/dev/null 2>&1; then
+    for engine in "${UE_ROOT:-}" "$HOME/Epic Games/UE_5.9" "${PROGRAMFILES:-C:/Program Files}/Epic Games/UE_5.9"; do
+        [ -n "$engine" ] || continue
+        py="$(cygpath -u "$engine")/Engine/Binaries/ThirdParty/Python3/3.13/Win64/python.exe"
+        if [ -f "$py" ]; then exec "$py" -I -B Tools/check_public_git.py; fi
+    done
+fi
+if command -v python3 >/dev/null 2>&1; then exec python3 -I -B Tools/check_public_git.py; fi
+exec python -I -B Tools/check_public_git.py

@@ -1,0 +1,4 @@
+interface:
+  display_name: "ProjectSande UE 5.9"
+  short_description: "ProjectSande의 C++ 빌드와 Unreal MCP 에디터 작업"
+  default_prompt: "$projectsande-ue 스킬로 현재 에디터 연결과 C++ 빌드 환경을 점검해 줘."
