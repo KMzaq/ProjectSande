@@ -24,8 +24,9 @@ const TCHAR* FTowerConversation::VoiceId() const
 	return TowerPhoneVoices::Get(Voice).Id;
 }
 
-FString FTowerConversation::Begin(int32 Seed, bool bHasMemo, bool bHasMirror)
+FString FTowerConversation::Begin(int32 Seed, bool bHasMemo, bool bHasMirror, const FTowerFloorPhone& InPhone)
 {
+	Location = InPhone;
 	Voice = static_cast<EVoice>(uint32(Seed) % UE_ARRAY_COUNT(TowerPhoneVoices::Profiles));
 	bMemo = bHasMemo;
 	bMirror = bHasMirror;
@@ -42,14 +43,15 @@ FString FTowerConversation::Begin(int32 Seed, bool bHasMemo, bool bHasMirror)
 			: TEXT("아직 거기야? 아까 한 얘기 벌써 잊었어?");
 		else Line = Profile.Return;
 	}
-	AskedAbout = FTowerPhoneInput::AskedProof(Line);
-	return Line;
+	const FString Greeting = Location.Localize(Line);
+	AskedAbout = FTowerPhoneInput::AskedProof(Greeting);
+	return Greeting;
 }
 
 FTowerConversation::FTurn FTowerConversation::Prepare(const FString& Question) const
 {
 	FTurn Turn;
-	Turn.Input = FTowerPhoneInput::Read(Question, AskedAbout);
+	Turn.Input = FTowerPhoneInput::Read(Question, AskedAbout, Location.Exit);
 	const FTowerPhoneInput& Input = Turn.Input;
 	const auto& Profile = TowerPhoneVoices::Get(Voice);
 	if (Input.bThreat) Turn.Beat = bWarned ? EBeat::Intrusion : EBeat::Warn;
@@ -142,7 +144,7 @@ FString FTowerConversation::Direction(const FTurn& Turn, bool bTeam) const
 {
 	// Both paths select the same scoped facts. The relay accepts only closed
 	// ASCII tags, never instructions, identifiers or raw memory in a header.
-	FString Line = bTeam ? TEXT("v2") : TowerPhoneVoices::Get(Voice).Persona;
+	FString Line = bTeam ? FString(TEXT("v2")) : Location.Localize(TowerPhoneVoices::Get(Voice).Persona);
 	auto Fact = [&](const TCHAR* Tag, const TCHAR* Description)
 	{
 		Line += bTeam ? TEXT(",") : TEXT(" ");
@@ -181,7 +183,8 @@ FString FTowerConversation::Direction(const FTurn& Turn, bool bTeam) const
 
 FString FTowerConversation::ClueLine() const
 {
-	return TowerPhoneVoices::Get(Voice).Clue;
+	if (!Location.ClueOverride.IsEmpty()) return Location.ClueOverride;
+	return Location.Localize(TowerPhoneVoices::Get(Voice).Clue);
 }
 
 FString FTowerConversation::Fallback(const FTurn& Turn) const
@@ -203,17 +206,17 @@ FString FTowerConversation::Fallback(const FTurn& Turn) const
 		return Profile.bPolite ? TEXT("그 손거울, 지금 갖고 계세요?") : TEXT("손거울은 네가 갖고 있어?");
 	case EBeat::Share:
 		if (Voice == EVoice::Mocking && Turn.Input.bConfession)
-			return FString(TEXT("…그 말은 남겨 둘게. ")) + Profile.Clue;
-		return FString(Profile.Lead) + TEXT(" ") + Profile.Clue;
+			return FString(TEXT("…그 말은 남겨 둘게. ")) + ClueLine();
+		return FString(Profile.Lead) + TEXT(" ") + ClueLine();
 	case EBeat::Withhold:
 		if (bWarned) return Profile.bPolite ? TEXT("아까 하신 말씀부터 취소해 주세요.") : TEXT("아까 한 말, 취소할 마음은 없어?");
 		if (Turn.Input.bOffer) return Profile.bPolite ? TEXT("말씀만으로 믿긴 어렵네요.") : TEXT("…말로는 뭘 못 해?");
-		return Profile.Refusal;
+		return Location.Localize(Profile.Refusal);
 	case EBeat::Laugh: return Exchanges % 2 ? TEXT("풉. …아, 계속해 봐.") : TEXT("하하. 그게 마지막으로 남길 말이야?");
 	default:
 		if (Turn.Input.bPromise) return Profile.bPolite ? TEXT("기다릴게요. 가져오시면 다시 전화해 주세요.") : TEXT("그럼 기다릴게. 약속한 거야.");
 		if (Turn.Input.bCare) return Profile.bPolite ? TEXT("…제 걱정을 다 해 주시네요.") : TEXT("그런 말은 참 오랜만이네.");
-		return Profile.SmallTalk;
+		return Location.Localize(Profile.SmallTalk);
 	}
 }
 
@@ -229,7 +232,8 @@ bool FTowerConversation::AcceptReply(const FTurn& Turn, FString& Reply, bool bTe
 		return false;
 
 	const bool bTool = Has(S, { TEXT("알람"), TEXT("녹음기"), TEXT("비상벨") });
-	const bool bRoute = Has(S, { TEXT("계단"), TEXT("출구"), TEXT("탈출") });
+	const bool bRoute = Has(S, { TEXT("계단"), TEXT("출구"), TEXT("탈출") })
+		|| (!Location.Exit.IsEmpty() && S.Contains(Location.Exit.Replace(TEXT(" "), TEXT(""))));
 	const bool bTactic = Has(S, { TEXT("유인"), TEXT("소리를쫓"), TEXT("소리를좇"), TEXT("소리를따라"),
 		TEXT("소리따라"), TEXT("끌어내"), TEXT("소리만따라"), TEXT("소리나는쪽"), TEXT("소리만좇"),
 		TEXT("소리만쫓"), TEXT("소리에반응"), TEXT("소리만듣"), TEXT("소리가나는쪽") })
@@ -250,8 +254,8 @@ bool FTowerConversation::AcceptReply(const FTurn& Turn, FString& Reply, bool bTe
 		const auto& Profile = TowerPhoneVoices::Get(Voice);
 		const TCHAR* Action = S.Contains(TEXT("비상벨")) ? TEXT("복도 비상벨을 울려")
 			: S.Contains(TEXT("녹음기")) ? TEXT("곳에 녹음기를 놔") : TEXT("곳에 알람시계를 놔");
-		Reply = FString(Profile.Lead) + TEXT(" 계단에서 먼 ") + Action +
-			(Profile.bPolite ? TEXT("요. 놈이 소리를 따라가면 내려가세요.") : TEXT(". 놈이 소리를 따라가면 내려가."));
+		Reply = Location.Localize(FString(Profile.Lead) + TEXT(" {Exit}에서 먼 ") + Action +
+			(Profile.bPolite ? TEXT("요. 놈이 소리를 따라가면 {Go}세요.") : TEXT(". 놈이 소리를 따라가면 {Go}.")));
 		return true;
 	}
 	if (bTool || bRoute || bTactic || Reply.Len() > 24 ||

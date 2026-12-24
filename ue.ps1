@@ -14,8 +14,9 @@ if ($Action -eq 'help') {
 .\ue.cmd check                 Resolve Editor rules and modules without linking
 .\ue.cmd build [editor|game]   Build Win64 Development (default editor)
 .\ue.cmd open                  Launch the interactive editor
-.\ue.cmd play                  Play Tower in a standalone window using UE 5.9
-.\ue.cmd play-gpt              Play with GPT phone dialogue (uses OpenAI API credits)
+.\ue.cmd play                  Play Tower on the Backrooms first floor
+.\ue.cmd play apartment        Play the original apartment test floor
+.\ue.cmd play-gpt [apartment]  Play with GPT phone dialogue (uses OpenAI API credits)
 .\ue.cmd test [capture]        Test apartment sight, doors, navigation and camera
 .\ue.cmd walk-floor [capture]  Also visit all six apartments and both landings
 .\ue.cmd test-controls [capture]  Test v0.01 movement on the original controls map
@@ -100,7 +101,13 @@ switch ($Action) {
         Start-Process -FilePath $editor -ArgumentList ('"{0}"' -f $project)
     }
     { $_ -in 'play','play-gpt' } {
-        $flags = @(('"{0}"' -f $project), '-game', $gameOnly, '-windowed', '-ResX=1600', '-ResY=900', '-NoP4')
+        $flags = @(('"{0}"' -f $project))
+        if ($Name -eq 'apartment') {
+            $flags += '/Game/Tower/Maps/Lvl_Apartment'
+        } elseif ($Name) {
+            throw "Use $Action or $Action apartment."
+        }
+        $flags += @('-game', $gameOnly, '-windowed', '-ResX=1600', '-ResY=900', '-NoP4')
         if ($Action -eq 'play') {
             Start-Process -FilePath $editor -ArgumentList $flags
             break
@@ -116,7 +123,8 @@ switch ($Action) {
                 $out = Join-Path $out $Name
             }
         }
-        & "$engine\Build\BatchFiles\RunUAT.bat" BuildCookRun "-project=$project" -noP4 -unattended -utf8output -platform=Win64 -clientconfig=Development -build -cook -stage -pak -iostore -package -archive "-archivedirectory=$out" -map=/Game/Tower/Maps/Lvl_Apartment -prereqs -NoDebugInfo
+        # Use the project MapsToCook list for both normal and team packages.
+        & "$engine\Build\BatchFiles\RunUAT.bat" BuildCookRun "-project=$project" -noP4 -unattended -utf8output -platform=Win64 -clientconfig=Development -build -cook -stage -pak -iostore -package -archive "-archivedirectory=$out" -prereqs -NoDebugInfo
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         if (!(Test-Path -LiteralPath "$out\Windows\ProjectSande.exe")) { throw 'Missing packaged executable.' }
         if ($Action -eq 'package-team') {

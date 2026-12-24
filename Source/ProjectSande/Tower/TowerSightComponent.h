@@ -10,6 +10,7 @@ class UAudioComponent;
 class UMaterialInterface;
 class USoundWave;
 class UTexture2D;
+struct FTowerFloor;
 
 // One sight field per local player. All visibility queries are from the pawn,
 // including when the player has moved the camera to another room.
@@ -22,18 +23,20 @@ public:
 	UTowerSightComponent();
 	void InitializeFloor(UCameraComponent* Camera, FVector Location);
 	void UpdateSight(FVector Location, float DeltaSeconds);
-	bool HasFloor() const { return !Walls.IsEmpty(); }
+	bool HasFloor() const;
+	const FTowerFloor& GetFloor() const;
 	uint32 GetBlockerRevision() const { return BlockerRevision; }
 	bool CanSee(FVector Point) const;
 	bool CanTrace(FVector From, FVector To) const;
 	FVector ClipFloorRay(FVector From, FVector UnitDirection, float Distance) const;
-	bool OpenRoom(const FString& Number);
+	bool OpenRoom(const FString& Id);
 	TFunction<bool(const FBox2D&)> EnemyInPortal;
 	bool WasSeen(FVector Point) const;
 	// Stable for this floor. Seeing through a doorway doesn't count as entering.
 	int32 CurrentRoomIndex() const;
+	FString CurrentRoomId() const;
 	bool InLinkedSpace() const;
-	const TowerSpace::FLink* FindLink(const FString& Number) const;
+	const TowerSpace::FLink* FindLink(const FString& Id) const;
 	FBox CameraBounds(const FBox& Base) const;
 	FString AreaName() const;
 
@@ -42,6 +45,7 @@ public:
 	int32 DoorForActor(const AActor* Actor) const;
 	FVector Approach(int32 Index) const;
 	const FBox2D& DoorPortal(int32 Index) const { return Doors[Index].Portal; }
+	static FVector DoorFace(const FBox2D& Portal, FVector From, double Clearance = 2.);
 	bool ToggleDoor(int32 Index);
 	bool GetDoorHint(FVector& Anchor, FString& Text) const;
 
@@ -51,7 +55,7 @@ private:
 		TWeakObjectPtr<AActor> Panel;
 		FVector Center;
 		FBox2D Portal;
-		FString Number;
+		FString Id;
 		float Amount = 0;
 		bool bOpening = false;
 	};
@@ -79,6 +83,8 @@ private:
 
 	TWeakObjectPtr<UAudioComponent> SlideSound;
 
+	const FTowerFloor* Floor = nullptr;
+	double MaskSpan = 0.;
 	TArray<FBox2D> Walls;
 	TArray<FBox2D> Blockers;
 	uint32 BlockerRevision = 0;
@@ -93,6 +99,8 @@ private:
 	bool Reachable(const FDoor& Door) const;
 	bool InThreshold(const FDoor& Door) const;
 	bool ConnectInteriors();
+	FVector2D Texel(FVector2D Point) const;
+	FIntRect InteriorPixels(const TowerSpace::FLink& Link) const;
 	void PaintWalls();
 	void RebuildBlockers();
 	double RayLength(FVector2D Origin, FVector2D Direction, bool bDrawSurface, double StopBefore = 0.) const;

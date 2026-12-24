@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 
 class AActor;
+class UWorld;
 
 namespace TowerSpace
 {
@@ -26,4 +27,6 @@ namespace TowerSpace
 	};
 
 	void Furnish104(FRoomBuilder& B);
+	struct FLink;
+	bool Prepare104(UWorld* World, const FVector& DoorCenter, FLink& Link);
 }

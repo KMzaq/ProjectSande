@@ -65,17 +65,14 @@ namespace TowerTacticalView
 		const bool bInteract = Button && Button->Action == ETowerAction::Interact;
 		const int32 Spot = bInteract ? (Button->Index == INDEX_NONE ? Run.Nearest() : Button->Index) : Run.Hover;
 		if ((!Button || bInteract) && Run.SpotVisible(Spot) && Run.Spots[Spot].Type == ETowerSpot::Switch)
-			return {Run.Spots[Spot].Ground + FVector(100, 0, 0), AlarmReach, TEXT("비상벨")};
+			return {Run.Spots[Spot].SoundOrigin(), AlarmReach, TEXT("비상벨")};
 		if (Run.InFight() && (!Button || bInteract) && Spot == INDEX_NONE)
 		{
 			const UTowerSightComponent& Sight = PC.GetSight();
 			const int32 Door = bInteract ? Sight.NearestDoor() : PC.CursorDoor();
 			if (Door != INDEX_NONE)
 			{
-				const FBox2D& Portal = Sight.DoorPortal(Door);
-				FVector Center(Portal.GetCenter(), 0.);
-				Center.X += (Feet.X < Center.X ? -1. : 1.) * (Portal.GetExtent().X + 2.);
-				return {Center, DoorNoise, TEXT("문 조작")};
+				return {Sight.DoorFace(Sight.DoorPortal(Door), Feet), DoorNoise, TEXT("문 조작")};
 			}
 		}
 		return Step(!Button && Path.Num() > 1 ? Path.Last() : Feet);

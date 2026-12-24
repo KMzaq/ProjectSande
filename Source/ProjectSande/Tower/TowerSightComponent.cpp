@@ -1,5 +1,6 @@
 #include "TowerSightComponent.h"
 
+#include "TowerFloor.h"
 #include "Camera/CameraComponent.h"
 #include "Components/AudioComponent.h"
 #include "Engine/Texture2D.h"
@@ -14,8 +15,6 @@
 namespace
 {
 	constexpr int32 Resolution = 768;
-	constexpr double PixelSize = 6.; // cm. The floor lies within +/- 2304 cm.
-	constexpr double Span = Resolution * PixelSize;
 	constexpr double Reach = 214.;
 	constexpr float SlideTime = .36f;
 
@@ -25,9 +24,11 @@ namespace
 		return FBox2D(FVector2D(Box.Min), FVector2D(Box.Max));
 	}
 
-	FVector2D Texel(FVector2D Point)
+	FVector DoorNormal(const FBox2D& Portal, FVector From)
 	{
-		return Point / PixelSize + FVector2D(Resolution / 2.);
+		const FVector2D Center = Portal.GetCenter(), Size = Portal.GetSize();
+		return Size.X > Size.Y ? FVector(0., From.Y < Center.Y ? -1. : 1., 0.)
+			: FVector(From.X < Center.X ? -1. : 1., 0., 0.);
 	}
 
 	int32 FirstPixel(double Value)
@@ -35,14 +36,20 @@ namespace
 		return FMath::Clamp(FMath::CeilToInt(Value - .5), 0, Resolution);
 	}
 
-	FIntRect InteriorPixels(const TowerSpace::FLink& Link)
-	{
-		const FBox2D Bounds = Link.Bounds().ExpandBy(14.);
-		const FVector2D Min = Texel(Bounds.Min), Max = Texel(Bounds.Max);
-		// The exterior face of the original wall stays on the building plan.
-		return FIntRect(FirstPixel(Texel(FVector2D(Link.Threshold)).X + 2.), FirstPixel(Min.Y),
-			FirstPixel(Max.X), FirstPixel(Max.Y));
-	}
+}
+
+FVector2D UTowerSightComponent::Texel(FVector2D Point) const
+{
+	return Point / (MaskSpan / Resolution) + FVector2D(Resolution / 2.);
+}
+
+FIntRect UTowerSightComponent::InteriorPixels(const TowerSpace::FLink& Link) const
+{
+	const FBox2D Bounds = Link.Bounds().ExpandBy(14.);
+	const FVector2D Min = Texel(Bounds.Min), Max = Texel(Bounds.Max);
+	// Keep the original wall face on the plan even when mask scale changes.
+	const FVector2D InnerEdge = Texel(FVector2D(Link.Threshold) + FVector2D(12., 0.));
+	return FIntRect(FirstPixel(InnerEdge.X), FirstPixel(Min.Y), FirstPixel(Max.X), FirstPixel(Max.Y));
 }
 
 UTowerSightComponent::UTowerSightComponent()
@@ -58,8 +65,22 @@ UTowerSightComponent::UTowerSightComponent()
 	RoomTone = Tone.Object;
 }
 
+bool UTowerSightComponent::HasFloor() const
+{
+	return Floor && Floor->bPlayable && MaskSpan > 0.;
+}
+
+const FTowerFloor& UTowerSightComponent::GetFloor() const
+{
+	check(Floor);
+	return *Floor;
+}
+
 void UTowerSightComponent::InitializeFloor(UCameraComponent* Camera, FVector Location)
 {
+	Floor = &TowerFloors::Resolve(GetWorld());
+	MaskSpan = Floor->Space.MaskHalfExtent * 2.;
+	if (!HasFloor()) return;
 	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
 	{
 		if (It->ActorHasTag(TEXT("TowerWall")))
@@ -72,20 +93,22 @@ void UTowerSightComponent::InitializeFloor(UCameraComponent* Camera, FVector Loc
 			Door.Panel = *It;
 			Door.Center = It->GetActorLocation();
 			Door.Portal = Footprint(*It);
-			Door.Number = It->Tags.IsValidIndex(1) ? It->Tags[1].ToString() : FString();
+			const int32 Tag = It->Tags.IndexOfByKey(FName(TEXT("TowerDoor"))) + 1;
+			Door.Id = It->Tags.IsValidIndex(Tag) ? It->Tags[Tag].ToString() : FString();
 		}
 	}
-	if (!HasFloor()) return;
-	const int32 Door104 = Doors.IndexOfByPredicate([](const FDoor& Door)
+	for (int32 Index = 0; Index < Floor->Space.Rooms.Num(); ++Index)
 	{
-		return Door.Number == TEXT("104") && Door.Center.Equals(FVector(190, -1040, 68), 1.);
-	});
-	if (Door104 != INDEX_NONE)
-	{
+		const FTowerRoom& Room = Floor->Space.Rooms[Index];
+		if (!Room.PrepareLink) continue;
+		const int32 DoorIndex = Doors.IndexOfByPredicate([&Room](const FDoor& Door) { return Door.Id == Room.Id; });
+		if (DoorIndex == INDEX_NONE) continue;
 		TowerSpace::FLink Link;
-		if (TowerSpace::Prepare104(GetWorld(), Link))
+		Link.RoomId = Room.Id;
+		Link.RoomIndex = Index;
+		Link.DoorIndex = DoorIndex;
+		if (Room.PrepareLink(GetWorld(), Doors[DoorIndex].Center, Link))
 		{
-			Link.DoorIndex = Door104;
 			Links.Add(MoveTemp(Link));
 		}
 	}
@@ -119,7 +142,7 @@ void UTowerSightComponent::InitializeFloor(UCameraComponent* Camera, FVector Loc
 	Mask->UpdateResource();
 	auto* Material = UMaterialInstanceDynamic::Create(Overlay, this);
 	Material->SetTextureParameterValue(TEXT("SightMask"), Mask);
-	Material->SetScalarParameterValue(TEXT("InvWorldSize"), 1.f / float(Span));
+	Material->SetScalarParameterValue(TEXT("InvWorldSize"), 1.f / float(MaskSpan));
 	Camera->PostProcessBlendWeight = 1.f;
 	Camera->AddOrUpdateBlendable(Material, 1.f);
 }
@@ -141,8 +164,9 @@ void UTowerSightComponent::UpdateSight(FVector Location, float DeltaSeconds)
 			continue;
 		}
 		Door.Amount = FMath::FInterpConstantTo(Door.Amount, Target, DeltaSeconds, 1.f / SlideTime);
-		const double Shift = Door.Portal.GetSize().Y * FMath::SmoothStep(0.f, 1.f, Door.Amount);
-		Panel->SetActorLocation(Door.Center + FVector(0, Shift, 0));
+		const FVector2D Size = Door.Portal.GetSize();
+		const FVector Slide = Size.X > Size.Y ? FVector(Size.X, 0, 0) : FVector(0, Size.Y, 0);
+		Panel->SetActorLocation(Door.Center + Slide * FMath::SmoothStep(0.f, 1.f, Door.Amount));
 		Panel->SetActorEnableCollision(Door.Amount < 1.f);
 		Panel->SetActorHiddenInGame(Door.Amount == 1.f);
 		bDoorsMoved = true;
@@ -151,7 +175,7 @@ void UTowerSightComponent::UpdateSight(FVector Location, float DeltaSeconds)
 	FIntRect MemoryUpdate(Resolution, Resolution, 0, 0);
 	for (TowerSpace::FLink& Link : Links)
 	{
-		const bool bInside = Link.bConnected && CurrentRoomIndex() == Link.DoorIndex;
+		const bool bInside = Link.bConnected && CurrentRoomIndex() == Link.RoomIndex;
 		if (bInside != Link.bShowMemory)
 		{
 			Link.bShowMemory = bInside;
@@ -176,7 +200,7 @@ bool UTowerSightComponent::ConnectInteriors()
 		if (Link.bConnected) continue;
 		// Manual open, scripted open and scenarios starting inside all use the
 		// same connection. Camera movement never changes the floor layout.
-		if (!Doors[Link.DoorIndex].bOpening && CurrentRoomIndex() != Link.DoorIndex) continue;
+		if (!Doors[Link.DoorIndex].bOpening && CurrentRoomIndex() != Link.RoomIndex) continue;
 		if (!Link.Connect()) continue;
 		Walls.RemoveSingle(Link.OriginalWall);
 		TArray<AActor*> Children;
@@ -225,7 +249,7 @@ double UTowerSightComponent::RayLength(FVector2D Origin, FVector2D Direction, bo
 {
 	const double InvX = 1. / (Direction.X == 0. ? 1.e-12 : Direction.X);
 	const double InvY = 1. / (Direction.Y == 0. ? 1.e-12 : Direction.Y);
-	double Limit = Span * 1.5;
+	double Limit = MaskSpan * 1.5;
 	for (const FBox2D& Box : Blockers)
 	{
 		const double X1 = (Box.Min.X - Origin.X) * InvX;
@@ -266,11 +290,12 @@ FVector UTowerSightComponent::ClipFloorRay(FVector From, FVector UnitDirection, 
 	return From + UnitDirection * FMath::Clamp(Wall - 2., 0., double(Distance));
 }
 
-bool UTowerSightComponent::OpenRoom(const FString& Number)
+bool UTowerSightComponent::OpenRoom(const FString& Id)
 {
+	if (Id.IsEmpty()) return false;
 	for (FDoor& Door : Doors)
 	{
-		if (Door.Number == Number && !Door.bOpening && Door.Panel.IsValid())
+		if (Door.Id == Id && !Door.bOpening && Door.Panel.IsValid())
 		{
 			Door.bOpening = true;
 			SlideSound = UGameplayStatics::SpawnSound2D(this, OpenSound);
@@ -294,7 +319,13 @@ FIntRect UTowerSightComponent::DrawField()
 
 	// A ray just past each side of every corner captures thin door slits at
 	// long range. Sorting the intersections gives the full 360-degree polygon.
-	Angles.Reset(8 * Blockers.Num());
+	Angles.Reset(8 * Blockers.Num() + 4);
+	// A floor can have open edges or no walls at all. Include the mask corners
+	// so the polygon still spans every unobstructed part of the floor.
+	const double Half = MaskSpan * .5;
+	for (double X : {-Half, Half})
+		for (double Y : {-Half, Half})
+			Angles.Add(FMath::Atan2(Y - Eye.Y, X - Eye.X));
 	for (const FBox2D& Box : Blockers)
 	{
 		for (double X : {Box.Min.X, Box.Max.X})
@@ -417,8 +448,13 @@ bool UTowerSightComponent::InThreshold(const FDoor& Door) const
 
 bool UTowerSightComponent::Reachable(const FDoor& Door) const
 {
-	const FVector Side(Eye.X < Door.Center.X ? -12. : 12., 0, 0);
-	return Door.Panel.IsValid() && CanSee(Door.Center + Side);
+	return Door.Panel.IsValid() && CanSee(DoorFace(Door.Portal, FVector(Eye, 0.), 4.));
+}
+
+FVector UTowerSightComponent::DoorFace(const FBox2D& Portal, FVector From, double Clearance)
+{
+	const FVector2D Extent = Portal.GetExtent();
+	return FVector(Portal.GetCenter(), 0.) + DoorNormal(Portal, From) * (FMath::Min(Extent.X, Extent.Y) + Clearance);
 }
 
 int32 UTowerSightComponent::NearestDoor() const
@@ -447,8 +483,8 @@ int32 UTowerSightComponent::DoorForActor(const AActor* Actor) const
 
 FVector UTowerSightComponent::Approach(int32 Index) const
 {
-	const FVector Portal = Doors[Index].Center;
-	return FVector(Portal.X + (Eye.X < Portal.X ? -127. : 127.), Portal.Y, 0.);
+	const FBox2D& Portal = Doors[Index].Portal;
+	return FVector(Portal.GetCenter(), 0.) + DoorNormal(Portal, FVector(Eye, 0.)) * 127.;
 }
 
 bool UTowerSightComponent::ToggleDoor(int32 Index)
@@ -470,22 +506,26 @@ bool UTowerSightComponent::GetDoorHint(FVector& Anchor, FString& Text) const
 	const FDoor& Door = Doors[Index];
 	Anchor = Door.Center + FVector(0, 0, 110);
 	if (Door.bOpening && InThreshold(Door)) return false;
-	Text = FString::Printf(TEXT("E    %s호   %s"), *Door.Number, Door.bOpening ? TEXT("닫기") : TEXT("열기"));
+	const int32 Room = Floor->Space.FindRoom(Door.Id);
+	const FString& Label = Room != INDEX_NONE ? Floor->Space.Rooms[Room].Label : Door.Id;
+	Text = FString::Printf(TEXT("E    %s   %s"), Label.IsEmpty() ? TEXT("문") : *Label, Door.bOpening ? TEXT("닫기") : TEXT("열기"));
 	return true;
 }
 
 int32 UTowerSightComponent::CurrentRoomIndex() const
 {
-	if (!HasFloor() || FMath::Abs(Eye.X) <= 190.) return INDEX_NONE;
+	if (!HasFloor()) return INDEX_NONE;
 	for (const TowerSpace::FLink& Link : Links)
 	{
-		if (Link.Contains(Eye)) return Link.DoorIndex;
+		if (Link.Contains(Eye)) return Link.RoomIndex;
 	}
-	if (FMath::Abs(Eye.X) >= 1190.) return INDEX_NONE;
-	return Doors.IndexOfByPredicate([this](const FDoor& Door)
-	{
-		return Door.Center.X * Eye.X > 0. && FMath::Abs(Eye.Y - Door.Center.Y) < 520.;
-	});
+	return Floor->Space.FindRoomAt(Eye);
+}
+
+FString UTowerSightComponent::CurrentRoomId() const
+{
+	const int32 Room = CurrentRoomIndex();
+	return Room != INDEX_NONE ? Floor->Space.Rooms[Room].Id : FString();
 }
 
 bool UTowerSightComponent::InLinkedSpace() const
@@ -493,9 +533,9 @@ bool UTowerSightComponent::InLinkedSpace() const
 	return Links.ContainsByPredicate([this](const TowerSpace::FLink& Link) { return Link.Contains(Eye); });
 }
 
-const TowerSpace::FLink* UTowerSightComponent::FindLink(const FString& Number) const
+const TowerSpace::FLink* UTowerSightComponent::FindLink(const FString& Id) const
 {
-	return Links.FindByPredicate([&Number](const TowerSpace::FLink& Link) { return Link.RoomNumber == Number; });
+	return Links.FindByPredicate([&Id](const TowerSpace::FLink& Link) { return Link.RoomId == Id; });
 }
 
 FBox UTowerSightComponent::CameraBounds(const FBox& Base) const
@@ -504,7 +544,7 @@ FBox UTowerSightComponent::CameraBounds(const FBox& Base) const
 	const int32 Room = CurrentRoomIndex();
 	for (const TowerSpace::FLink& Link : Links)
 	{
-		if (!Link.bConnected || Room != Link.DoorIndex) continue;
+		if (!Link.bConnected || Room != Link.RoomIndex) continue;
 		const FBox2D Extra = Link.Bounds();
 		Area += FVector(Extra.Min, 0.);
 		Area += FVector(Extra.Max, 0.);
@@ -516,8 +556,10 @@ FString UTowerSightComponent::AreaName() const
 {
 	if (!HasFloor()) return TEXT("B1   /   정비 구역");
 	const int32 Room = CurrentRoomIndex();
-	if (Room != INDEX_NONE) return FString::Printf(TEXT("1F   /   %s호"), *Doors[Room].Number);
-	if (Eye.Y < -1560.) return TEXT("1F   /   승강기 앞");
-	if (Eye.Y > 1560.) return TEXT("1F   /   비상계단");
-	return TEXT("1F   /   공용 복도");
+	if (Room != INDEX_NONE) return Floor->Space.Rooms[Room].AreaName;
+	for (const FTowerArea& Area : Floor->Space.Areas)
+	{
+		if (Area.Bounds.IsInside(Eye)) return Area.Label;
+	}
+	return Floor->Space.DefaultArea;
 }

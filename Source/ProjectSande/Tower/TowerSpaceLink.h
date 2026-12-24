@@ -3,7 +3,6 @@
 #include "CoreMinimal.h"
 
 class AActor;
-class UWorld;
 
 // A room is authored about its own entrance. Before the first open, the room
 // lives off the playable floor. Connecting two parallel thresholds translates
@@ -13,7 +12,7 @@ namespace TowerSpace
 {
 	struct FLink
 	{
-		FString RoomNumber;
+		FString RoomId;
 		FVector Threshold = FVector::ZeroVector;
 		FVector2D Size = FVector2D::ZeroVector;
 		TWeakObjectPtr<AActor> Interior;
@@ -21,6 +20,7 @@ namespace TowerSpace
 		TArray<TWeakObjectPtr<AActor>> Exterior;
 		TArray<TWeakObjectPtr<AActor>> Window;
 		int32 DoorIndex = INDEX_NONE;
+		int32 RoomIndex = INDEX_NONE;
 		bool bConnected = false;
 		bool bShowMemory = false;
 
@@ -30,6 +30,4 @@ namespace TowerSpace
 		bool Contains(FVector2D Point) const;
 		bool Connect();
 	};
-
-	bool Prepare104(UWorld* World, FLink& Link);
 }

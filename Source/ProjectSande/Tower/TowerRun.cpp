@@ -10,6 +10,7 @@
 #include "Kismet/KismetSystemLibrary.h"
 #include "Sound/SoundWave.h"
 #include "UObject/ConstructorHelpers.h"
+#include "UObject/Package.h"
 #include "Engine/World.h"
 #include "NavigationData.h"
 #include "NavigationSystem.h"
@@ -37,7 +38,8 @@ void UTowerRun::Setup(ATowerPlayerController* Controller, UCameraComponent* Came
 {
 	PC = Controller;
 	View = Camera;
-	Enabled = true;
+	Enabled = GetFloor().bPlayable;
+	if (!Enabled) return;
 	Seed = FMath::Rand();
 	FParse::Value(FCommandLine::Get(), TEXT("TowerSeed="), Seed);
 	Dice.Initialize(Seed);
@@ -46,6 +48,7 @@ void UTowerRun::Setup(ATowerPlayerController* Controller, UCameraComponent* Came
 	if (GetWorld()->URL.HasOption(TEXT("Again"))) Act(ActionId::Begin);
 }
 
+const FTowerFloor& UTowerRun::GetFloor() const { return PC->GetSight().GetFloor(); }
 UTowerEncounter* UTowerRun::Foes() const { return PC->Encounter.Get(); }
 UTowerPhone* UTowerRun::Call() const { return PC->Phone.Get(); }
 bool UTowerRun::InFight() const { return Enabled && Foes()->InCombat(); }
@@ -125,7 +128,8 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 	{
 		if (bInTransit) return;
 		bInTransit = true;
-		UGameplayStatics::OpenLevel(this, TEXT("/Game/Tower/Maps/Lvl_Apartment"), true,
+		const FString Level = UWorld::RemovePIEPrefix(GetWorld()->GetOutermost()->GetName());
+		UGameplayStatics::OpenLevel(this, FName(*Level), true,
 			bReduced ? TEXT("Again?Reduced") : TEXT("Again"));
 		return;
 	}
@@ -152,7 +156,7 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 			return false;
 		};
 		Sound(Chime);
-		Notice(TEXT("101호에서 깨어났다. 물자를 챙겨 비상계단으로 가자."), true);
+		Notice(GetFloor().Text.Start, true);
 		return;
 	}
 	if (Page == PageId::Clear || Page == PageId::Death) return;
@@ -411,7 +415,7 @@ void UTowerRun::Step(float Delta)
 		SpentDistance += float(FVector::Dist2D(Feet, MoveFeet));
 		MoveFeet = Feet;
 	}
-	// Exploration costs sanity once per apartment, independent of path length or pace.
+	// Exploration costs sanity once per room, independent of path length or pace.
 	if (Travel > 0.)
 	{
 		const int32 Room = PC->GetSight().CurrentRoomIndex();
@@ -433,7 +437,7 @@ void UTowerRun::Step(float Delta)
 		FootDistance = 0.f;
 		const bool bSoft = QuietSteps();
 		Foes()->Footstep(LastFeet, TowerTactics::StepReach(bSoft));
-		Sound(Foot, (FMath::Abs(LastFeet.X) < 190 ? 1.05f : .6f) * (bSoft ? .22f : 1.f));
+		Sound(Foot, (GetFloor().IsHall(LastFeet) ? 1.05f : .6f) * (bSoft ? .22f : 1.f));
 	}
 	Effects(Delta);
 	StepEvents(Delta, Walked);

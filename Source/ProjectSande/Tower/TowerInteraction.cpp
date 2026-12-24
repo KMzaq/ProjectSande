@@ -13,12 +13,14 @@ namespace
 	using PageType = ETowerPage;
 }
 
-int32 UTowerRun::Put(SpotId Type, FVector Ground, FName Shape, TArray<Item> Contents)
+int32 UTowerRun::Put(SpotId Type, FVector Ground, FName Shape, TArray<Item> Contents, float Yaw)
 {
 	FTowerSpot Spot{Type, Ground, {}, MoveTemp(Contents)};
+	if (Type == SpotId::Loose && Shape.IsNone() && !Spot.Loot.IsEmpty())
+		Shape = FName(TowerItems::Info(Spot.Loot[0]).Kind);
 	if (!Shape.IsNone())
 	{
-		Spot.Model = PC->Pieces->Create(Shape, Ground, Type == SpotId::Loose ? 200.f : (Ground.X > 0 ? 180.f : 0.f));
+		Spot.Model = PC->Pieces->Create(Shape, Ground, Yaw);
 		if (Spot.Model.IsValid()) Spot.Model->SetActorHiddenInGame(!PC->IsPointVisible(Ground));
 	}
 	switch (Type)
@@ -35,36 +37,23 @@ int32 UTowerRun::Put(SpotId Type, FVector Ground, FName Shape, TArray<Item> Cont
 
 void UTowerRun::Populate()
 {
-	// Guaranteed routes to both clues and a reusable distraction. Extra finds vary per run.
-	const auto Loose = [this](FVector Point, Item Id)
+	const FTowerFloor& Floor = GetFloor();
+	for (const FTowerPlacement& Placement : Floor.Placements)
 	{
-		Put(SpotId::Loose, Point, FName(TowerItems::Info(Id).Kind), {Id});
-	};
-	Put(SpotId::Crate, {-526,-968,1}, TEXT("Crate"), {Item::Lamp,Item::Cell});
-	Loose({-865,-1089,2}, Item::Aid);
-	Put(SpotId::Drawer, {-1065,-1218,1}, TEXT("Cache"), {Item::Calm,Item::Chalk});
-	Put(SpotId::Drawer, {-565,73,1}, TEXT("Cache"), {Item::Alarm,Item::Memo});
-	Loose({-810,-52,1}, Item::Key);
-	Put(SpotId::Phone, {-819,1511,0}, NAME_None);
-	Put(SpotId::Crate, {-490,1122,1}, TEXT("Crate"), {Item::Mirror});
-	Put(SpotId::Crate, {833,-975,1}, TEXT("Crate"), {Item::Aid,Item::Cell});
-	Put(SpotId::Locked, {510,70,1}, TEXT("Cache"), {Item::Recorder,Item::Calm,Item::Cell});
-	Loose({800,-62,1}, Item::Mirror);
-	Put(SpotId::Crate, {826,1093,1}, TEXT("Crate"), {Item::Recorder,Item::Calm});
-	Put(SpotId::Switch, {-115,280,0}, TEXT("Beacon"));
-	Put(SpotId::Lift, {-650,-1760,0}, NAME_None);
-	Put(SpotId::Exit, {432,1760,0}, NAME_None);
+		const int32 Index = Put(Placement.Type, Placement.Ground, Placement.Shape, Placement.Loot, Placement.Yaw);
+		Spots[Index].SoundOffset = Placement.SoundOffset;
+	}
 
-	TArray<Item> Extras{Item::Aid, Item::Chalk, Item::Cell, Item::Calm, Item::Alarm, Item::Cell};
-	for (int32 I = 0; I < 6; ++I)
+	TArray<Item> Extras = Floor.ExtraLoot;
+	for (const FTowerDropZone& Zone : Floor.DropZones)
 	{
-		const float X = (I < 3 ? -1.f : 1.f) * Dice.FRandRange(955.f, 1050.f);
-		const float Y = ((I % 3) - 1) * 1040.f + Dice.FRandRange(-65.f, 68.f);
-		const int32 Slot = Dice.RandRange(0, Extras.Num()-1);
-		// Move 104's existing roll to the far window without changing the loot
-		// pool, the seed sequence or supplies in the front room's crate.
-		const auto* Link = I == 3 ? PC->GetSight().FindLink(TEXT("104")) : nullptr;
-		Loose(Link ? Link->ToFloor({840,65,1}) : FVector(X,Y,1), Extras[Slot]);
+		if (Extras.IsEmpty()) break;
+		const float X = Dice.FRandRange(Zone.From.X, Zone.To.X);
+		const float Y = Dice.FRandRange(Zone.From.Y, Zone.To.Y);
+		const int32 Slot = Dice.RandRange(0, Extras.Num() - 1);
+		const TowerSpace::FLink* Link = Zone.LinkId.IsEmpty() ? nullptr : PC->GetSight().FindLink(Zone.LinkId);
+		const FVector Drop = Link ? Link->ToFloor(Zone.LinkedPoint) : FVector(X,Y,1);
+		Put(SpotId::Loose, Drop, NAME_None, {Extras[Slot]});
 		Extras.RemoveAt(Slot);
 	}
 }
@@ -94,8 +83,8 @@ FString UTowerRun::SpotText(int32 Id) const
 	case SpotId::Phone: return bAnswered ? TEXT("다시 전화 걸기") : TEXT("전화 받기");
 	case SpotId::Switch: return TEXT("비상벨 울리기");
 	case SpotId::Rift: return TEXT("잔상 조사");
-	case SpotId::Lift: return TEXT("승강기 조사");
-	case SpotId::Exit: return TEXT("비상계단으로");
+	case SpotId::Lift: return GetFloor().Text.LiftAction;
+	case SpotId::Exit: return GetFloor().Text.ExitAction;
 	}
 	return {};
 }
@@ -235,9 +224,9 @@ void UTowerRun::Search(int32 Id)
 			bRinging = false;
 			bAnswered = true;
 			Change(PageType::Dialogue);
-			Call()->Open(Seed, Bag.Has(Item::Memo), Bag.Has(Item::Mirror), FMath::RoundToInt(Sanity));
+			Call()->Open(Seed, Bag.Has(Item::Memo), Bag.Has(Item::Mirror), FMath::RoundToInt(Sanity), GetFloor().Phone);
 		}
-		else if (Foes()->ExitBlocked()) Notice(TEXT("청취자가 계단을 가로막고 있다."), true);
+		else if (Foes()->ExitBlocked()) Notice(GetFloor().Text.ExitBlocked, true);
 		else Change(PageType::Exit);
 		return;
 	}
@@ -245,11 +234,11 @@ void UTowerRun::Search(int32 Id)
 	{
 		if (SignalRemaining > 0.f) { Notice(TEXT("비상벨이 이미 울리고 있다.")); return; }
 		SignalRemaining = 15.f;
-		Noise(Spot.Ground + FVector(100,0,0), 15.f, Item::None);
+		Noise(Spot.SoundOrigin(), SignalRemaining, Item::None);
 	}
 	else if (Spot.Type == SpotId::Lift)
 	{
-		Notice(TEXT("승강기는 멈췄다. 계단 반대쪽에서 비상벨을 울려라."), true);
+		Notice(GetFloor().Text.LiftHint, true);
 		bKnow = true;
 		Sound(3);
 	}
@@ -258,7 +247,7 @@ void UTowerRun::Search(int32 Id)
 	{
 		if (Spot.Type == SpotId::Locked)
 		{
-			if (!Bag.Has(Item::Key)) { Notice(TEXT("황동 열쇠가 필요하다. 102호를 찾아보자.")); return; }
+			if (!Bag.Has(Item::Key)) { Notice(GetFloor().Text.Locked); return; }
 			Bag.Take(Item::Key);
 			Spot.Type = SpotId::Drawer;
 		}
@@ -336,7 +325,7 @@ void UTowerRun::Use()
 		break;
 	case Item::Memo:
 		bKnow = true;
-		Notice(TEXT("경비 일지  /  청취자는 소리만 좇는다. 비상벨로 계단에서 유인하라."), true);
+		Notice(GetFloor().Text.Memo, true);
 		Change(PageType::Log);
 		return;
 	case Item::Key: case Item::Mirror:
@@ -348,7 +337,7 @@ void UTowerRun::Use()
 			Search(I);
 			return;
 		}
-		Notice(Id == Item::Key ? TEXT("105호의 잠긴 서랍 곁에서 사용하자.") : TEXT("가까이에 비춰 볼 만한 대상이 없다."));
+		Notice(Id == Item::Key ? GetFloor().Text.KeyHint : FString(TEXT("가까이에 비춰 볼 만한 대상이 없다.")));
 		return;
 	default: return;
 	}

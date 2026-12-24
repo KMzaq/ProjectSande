@@ -18,6 +18,6 @@ struct FTowerPhoneInput
 	bool bAmbiguous = false;
 	bool bConfession = false;
 
-	static FTowerPhoneInput Read(const FString& Text, EProof AskedAbout);
+	static FTowerPhoneInput Read(const FString& Text, EProof AskedAbout, const FString& ExitLabel);
 	static EProof AskedProof(const FString& Line);
 };

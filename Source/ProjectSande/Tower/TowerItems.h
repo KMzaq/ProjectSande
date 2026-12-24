@@ -28,7 +28,7 @@ namespace TowerItems
 		{TEXT("Mirror"), TEXT("손거울"), TEXT("한 손에 들어오는 작은 거울이다. 가까이 있는 대상을 비춰 볼 수 있다."), 2, false},
 		{TEXT("Aid"), TEXT("구급 상자"), TEXT("체력을 40 회복한다. 체력이 가득 차면 소모되지 않는다."), 3, true},
 		{TEXT("Calm"), TEXT("진정제"), TEXT("정신력을 35 회복한다. 정신력이 가득 차면 소모되지 않는다."), 2, true},
-		{TEXT("Key"), TEXT("황동 열쇠"), TEXT("105호의 잠긴 서랍 근처에서 사용한다. 서랍을 직접 조사해도 된다."), 2, true},
+		{TEXT("Key"), TEXT("황동 열쇠"), TEXT("잠긴 서랍 근처에서 사용한다. 서랍을 직접 조사해도 된다."), 2, true},
 		{TEXT("Chalk"), TEXT("분필"), TEXT("시야 안의 바닥에 하얀 표식을 남긴다. 돌아오는 길을 표시할 수 있다."), 2, true},
 		{TEXT("None"), TEXT("빈칸"), TEXT(""), 0, false}
 	};

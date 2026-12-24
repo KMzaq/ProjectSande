@@ -2,7 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
-#include "TowerItems.h"
+#include "TowerFloor.h"
 #include "TowerRun.generated.h"
 
 class ATowerPlayerController;
@@ -18,7 +18,6 @@ enum class ETowerAction
 	Begin, Back, Bag, Journal, Pause, Resume, Reset, Quit, Effects, Graphics, EndTurn,
 	Attack, Use, Drop, Slot, Interact, HangUp, Flash, ConfirmExit, Scavenge, Shove, Guard, Sneak
 };
-enum class ETowerSpot { Loose, Crate, Drawer, Locked, Phone, Switch, Rift, Exit, Lift };
 
 struct FTowerSpot
 {
@@ -30,6 +29,8 @@ struct FTowerSpot
 	bool bOpened = false;
 	float Height = 32;
 	float Range = 162;
+	FVector SoundOffset = FVector::ZeroVector;
+	FVector SoundOrigin() const { return Ground + SoundOffset; }
 };
 
 struct FTowerButton
@@ -86,6 +87,7 @@ public:
 	UTowerEncounter* Foes() const;
 	UTowerPhone* Call() const;
 	bool Enabled = false;
+	const FTowerFloor& GetFloor() const;
 	ETowerPage Page = ETowerPage::Title;
 	FTowerPack Bag;
 	TArray<FTowerButton> Buttons;
@@ -169,7 +171,7 @@ private:
 	bool bQuiet = false;
 	void Change(ETowerPage Next);
 	void Populate();
-	int32 Put(ETowerSpot Kind, FVector Ground, FName Shape, TArray<ETowerItem> Contents = {});
+	int32 Put(ETowerSpot Kind, FVector Ground, FName Shape, TArray<ETowerItem> Contents = {}, float Yaw = 200.f);
 	void Search(int32 Id);
 	void Use();
 	void Drop();

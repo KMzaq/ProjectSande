@@ -1,4 +1,5 @@
 #include "TowerEncounter.h"
+#include "TowerFloor.h"
 #include "TowerPieces.h"
 #include "TowerPlayerController.h"
 #include "TowerSightComponent.h"
@@ -13,7 +14,6 @@
 
 namespace TowerEncounter
 {
-	const FVector GuardPoint(45, 1530, 0);
 	constexpr float EnemySpeed = 410.f;
 	constexpr float GuardSpeed = 275.f;
 	constexpr float HitCost = 4.f;
@@ -30,8 +30,11 @@ void UTowerEncounter::Start(ATowerPlayerController* PC, UTowerPieces* Pieces, in
 {
 	if (Walker()) Walker()->Destroy();
 	if (Listener()) Listener()->Destroy();
+	Roamer.Reset();
+	Sentry.Reset();
 	Player = PC;
 	Art = Pieces;
+	Placement = &PC->GetSight().GetFloor().Encounter;
 	RoamTrail = FTrail();
 	ListenTrail = FTrail();
 	bCombat = bEnemyTurn = bDazed = false;
@@ -41,15 +44,21 @@ void UTowerEncounter::Start(ATowerPlayerController* PC, UTowerPieces* Pieces, in
 	SearchRemaining = SoundRemaining = Impact = Elapsed = RecoveryTime = 0.f;
 	WalkerTarget = EStimulus::Other;
 	ActionBudget = Stalled = Delay = 0.f;
+	Health = 0;
+	if (!Placement->Walker.IsSet()) return;
+	const FTowerWalkerPlacement& Route = Placement->Walker.GetValue();
 	FRandomStream Random(Seed);
 	IdleRemaining = Random.FRandRange(.5f, 2.f);
-	bGoingLeft = Random.RandRange(0, 1) == 0;
-	SpawnWalker(FVector(Random.FRandRange(560.f, 720.f), -1040, 0));
+	bTowardStart = Random.RandRange(0, 1) == 0;
+	// One draw for the whole segment preserves the seeded spawn sequence.
+	SpawnWalker(Route.SpawnStart + (Route.SpawnEnd - Route.SpawnStart) * Random.FRand());
 }
 
 void UTowerEncounter::SpawnWalker(FVector Ground)
 {
-	Roamer = Art->Create(TEXT("Walker"), Ground, bGoingLeft ? 180.f : 0.f);
+	const FTowerWalkerPlacement& Route = Placement->Walker.GetValue();
+	const FVector Facing = bTowardStart ? Route.PatrolStart - Route.PatrolEnd : Route.PatrolEnd - Route.PatrolStart;
+	Roamer = Art->Create(TEXT("Walker"), Ground, float(Facing.Rotation().Yaw));
 	Health = Walker() ? 60 : 0;
 	if (Walker())
 	{
@@ -60,13 +69,14 @@ void UTowerEncounter::SpawnWalker(FVector Ground)
 
 void UTowerEncounter::WakeListener()
 {
-	if (HasListener() || !Art) return;
-	Sentry = Art->Create(TEXT("Listener"), TowerEncounter::GuardPoint, -90.f);
+	if (HasListener() || !Art || !Placement || !Placement->Listener.IsSet()) return;
+	const FTowerListenerPlacement& Guard = Placement->Listener.GetValue();
+	Sentry = Art->Create(TEXT("Listener"), Guard.GuardPoint, Guard.GuardYaw);
 	if (Listener())
 	{
 		Listener()->Tags.AddUnique(TEXT("TowerEnemy"));
-		Listener()->SetActorHiddenInGame(!Player->IsPointVisible(TowerEncounter::GuardPoint));
-		LastHeard = TowerEncounter::GuardPoint;
+		Listener()->SetActorHiddenInGame(!Player->IsPointVisible(Guard.GuardPoint));
+		LastHeard = Guard.GuardPoint;
 		if (SoundRemaining > 0.f && !Hears(Listener(), SoundOrigin, TowerTactics::AlarmReach)) SoundRemaining = 0.f;
 	}
 }
@@ -83,13 +93,11 @@ void UTowerEncounter::WakeWalker()
 
 void UTowerEncounter::ProvokeFromPhone()
 {
-	if (bCombat || !Player || !Player->GetPawn() || !Art) return;
+	if (bCombat || !Player || !Player->GetPawn() || !Art || !Placement || !Placement->Walker.IsSet()) return;
 
-	// The clear aisle in 103 is visible from the phone. Check the projected
-	// endpoint as well so a navmesh adjustment never starts a fight out of sight.
+	// Check the projected endpoint so navigation cannot move an intrusion out of sight.
 	const FVector Hero = Player->GetNavAgentLocation();
-	const FVector Aisle[] = { {-690, 1040, 0}, {-835, 1040, 0}, {-700, 1190, 0}, {-515, 1040, 0} };
-	for (const FVector& Spot : Aisle)
+	for (const FVector& Spot : Placement->PhoneIntrusions)
 	{
 		FTrail Approach;
 		Plan(Approach, Hero, Spot);
@@ -154,7 +162,9 @@ void UTowerEncounter::Footstep(FVector Point, float Reach)
 
 bool UTowerEncounter::ExitBlocked() const
 {
-	return Listener() && FVector::Dist2D(Listener()->GetActorLocation(), TowerEncounter::GuardPoint) <= 300.;
+	if (!Listener()) return false;
+	const FTowerListenerPlacement& Guard = Placement->Listener.GetValue();
+	return FVector::Dist2D(Listener()->GetActorLocation(), Guard.GuardPoint) <= Guard.BlockRadius;
 }
 
 void UTowerEncounter::TurnDoor(const FBox2D& Portal)
@@ -162,7 +172,7 @@ void UTowerEncounter::TurnDoor(const FBox2D& Portal)
 	RoamTrail.Invalidate();
 	ListenTrail.Invalidate();
 	if (bCombat) CombatNoise(FVector(Portal.GetCenter(), 0.), TowerTactics::DoorNoise,
-		EStimulus::Other, Portal.GetExtent().X + 2.);
+		EStimulus::Other, &Portal);
 }
 
 void UTowerEncounter::Plan(FTrail& Trail, FVector From, FVector Goal) const
@@ -302,14 +312,14 @@ bool UTowerEncounter::Hears(AActor* Actor, FVector Point, float Reach, FTrail* D
 	return true;
 }
 
-void UTowerEncounter::CombatNoise(FVector Point, float Reach, EStimulus Kind, double DoorOffset)
+void UTowerEncounter::CombatNoise(FVector Point, float Reach, EStimulus Kind, const FBox2D* Portal)
 {
 	if (!bCombat) return;
 	// Both faces of a sliding door emit sound, even before the leaf starts to
 	// move. Investigate the door itself, not the operator behind it.
 	auto Source = [&](AActor* Actor)
 	{
-		return Point + FVector(Actor && Actor->GetActorLocation().X < Point.X ? -DoorOffset : DoorOffset, 0., 0.);
+		return Portal && Actor ? UTowerSightComponent::DoorFace(*Portal, Actor->GetActorLocation()) : Point;
 	};
 	const FVector WalkerPoint = Source(Walker());
 	const FVector ListenerPoint = Source(Listener());
@@ -673,10 +683,11 @@ float UTowerEncounter::Patrol(float Delta)
 	}
 	IdleRemaining -= Delta;
 	if (IdleRemaining > 0.f) return 0.f;
-	const FVector Endpoint(bGoingLeft ? 460 : 815, -1040, 0);
+	const FTowerWalkerPlacement& Route = Placement->Walker.GetValue();
+	const FVector Endpoint = bTowardStart ? Route.PatrolStart : Route.PatrolEnd;
 	if (FVector::Dist2D(Endpoint, Walker()->GetActorLocation()) <= 12.)
 	{
-		bGoingLeft = !bGoingLeft;
+		bTowardStart = !bTowardStart;
 		IdleRemaining = 1.8f;
 		return 0.f;
 	}
@@ -685,7 +696,7 @@ float UTowerEncounter::Patrol(float Delta)
 
 float UTowerEncounter::UpdateListener(float Delta)
 {
-	const FVector Goal = IsLured() ? SoundOrigin : TowerEncounter::GuardPoint;
+	const FVector Goal = IsLured() ? SoundOrigin : Placement->Listener.GetValue().GuardPoint;
 	const float Pace = IsLured() ? 1.f : .65f;
 	return Advance(Listener(), ListenTrail, Goal, TowerEncounter::GuardSpeed * Pace * Delta) > 0.f ? Pace : 0.f;
 }

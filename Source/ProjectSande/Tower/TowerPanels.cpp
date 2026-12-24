@@ -144,7 +144,7 @@ namespace TowerPanels
 			Box(X, Y, 67, 3, Mint);
 			Mark(X+36, Y+54);
 			Text(Heading, X+73, Y+44, 20, Ice, true);
-			Text(TEXT("T O W E R    /    01"), X+W-103, Y+44, 11, Grey, true, true);
+			Text(Run.GetFloor().Text.Badge, X+W-103, Y+44, 11, Grey, true, true);
 			Box(X+36, Y+82, W-72, 1, Edge);
 		}
 
@@ -160,7 +160,7 @@ namespace TowerPanels
 
 	void FPainter::Title() const
 	{
-		// Fade into the live apartment, leaving its lights visible.
+		// Fade into the live floor, leaving its lights visible.
 		const float Step = Canvas.SizeX / 96.f;
 		for (int32 I = 0; I < 96; ++I)
 		{
@@ -168,14 +168,15 @@ namespace TowerPanels
 			Hud.DrawRect(Ink.CopyWithNewOpacity(Shade), I*Step, 0, Step+.3f, Canvas.SizeY);
 		}
 		Mark(109, 105, 1.4f);
-		Text(TEXT("1층    /    무응답"), 154, 93, 15, Mint, true);
+		const FTowerFloorText& Copy = Run.GetFloor().Text;
+		Text(Copy.Title, 154, 93, 15, Mint, true);
 		Box(108, 135, 418, 1, Edge);
 		for (int32 I = 0; I < 5; ++I)
 			Text(FString::Chr(TEXT("TOWER")[I]), 140 + I*87, 215, 64, Ice, true, true);
 		Box(108, 293, 25, 2, Amber);
-		Text(TEXT("닫힌 문 너머에서 전화가 울린다."), 148, 293, 16, Amber);
-		Text(TEXT("102호를 수색하거나 103호에서 전화를 받으세요."), 108, 353, 14, Ice, false, false, 418);
-		Text(TEXT("복도 동쪽의 비상계단까지 살아서 가세요."), 108, 386, 14, Ice);
+		Text(Copy.Tagline, 148, 293, 16, Amber, false, false, 378);
+		Text(Copy.Briefing, 108, 353, 14, Ice, false, false, 418);
+		Text(Copy.Objective, 108, 386, 14, Ice, false, false, 418);
 		Button(108, 461, 418, 60, TEXT("탐색 시작"), Action::Begin, true);
 		Effects(108, 535, 278);
 		Button(398, 535, 128, 46, TEXT("종료"), Action::Quit);
@@ -266,7 +267,9 @@ namespace TowerPanels
 		{
 			Text(FString::Printf(TEXT("수량  %d     /     전투 중 사용  %d AP"), Chosen.Count, Info.Cost),
 				789, 334, 12, Grey);
-			Paragraph(Info.Description, 789, 381, 387, 14, 29, 4);
+			const FString& KeyDescription = Run.GetFloor().Text.KeyDescription;
+			Paragraph(Chosen.Item == ETowerItem::Key && !KeyDescription.IsEmpty() ? *KeyDescription : Info.Description,
+				789, 381, 387, 14, 29, 4);
 			if (Chosen.Item != ETowerItem::Cell)
 			{
 				const TCHAR* Verb = TowerItems::Targeted(Chosen.Item) ? TEXT("놓을 곳 선택") :
@@ -307,7 +310,7 @@ namespace TowerPanels
 	void FPainter::Dialogue()
 	{
 		Y0 += .275f * (Canvas.SizeY - 810*S);
-		Frame(352, 78, 736, 671, TEXT("103호    /    수화기"));
+		Frame(352, 78, 736, 671, Run.GetFloor().Text.PhoneTitle);
 		const UTowerPhone* Phone = Run.Call();
 		if (Phone)
 		{
@@ -386,9 +389,10 @@ namespace TowerPanels
 
 	void FPainter::Result(bool Cleared) const
 	{
-		Frame(323, 149, 794, 512, TEXT("1층    /    무응답"));
-		Text(Cleared ? TEXT("비상계단 도착") : TEXT("생존 실패"), 720, 303, 32, Cleared ? Mint : Amber, true, true);
-		Text(Cleared ? TEXT("문이 닫히자 복도의 발소리도 끊겼다.") : TEXT("한참 뒤, 빈 방에서 전화가 다시 울렸다."),
+		const FTowerFloorText& Copy = Run.GetFloor().Text;
+		Frame(323, 149, 794, 512, Copy.Title);
+		Text(Cleared ? *Copy.ClearTitle : TEXT("생존 실패"), 720, 303, 32, Cleared ? Mint : Amber, true, true);
+		Text(Cleared ? Copy.Cleared : Copy.Died,
 			720, 371, 15, Ice, false, true);
 		Box(359, 424, 722, 1, Edge);
 		const int32 Seconds = FMath::FloorToInt(Run.Time);
@@ -410,9 +414,9 @@ namespace TowerPanels
 
 	void FPainter::Exit() const
 	{
-		Frame(397, 248, 646, 314, TEXT("동쪽 비상계단"));
+		Frame(397, 248, 646, 314, Run.GetFloor().Text.ExitTitle);
 		Text(TEXT("이 층을 떠나시겠습니까?"), 720, 391, 19, Ice, true, true);
-		Button(433, 465, 305, 55, TEXT("비상계단으로 나가기"), Action::ConfirmExit, true);
+		Button(433, 465, 305, 55, Run.GetFloor().Text.ExitConfirm, Action::ConfirmExit, true);
 		Button(750, 465, 257, 55, TEXT("돌아가기"), Action::Back);
 	}
 }

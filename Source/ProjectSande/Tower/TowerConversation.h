@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "TowerFloorPhone.h"
 #include "TowerPhoneInput.h"
 
 // Run-local memory. Preparing a turn has no side effects, even if the call
@@ -19,7 +20,7 @@ struct FTowerConversation
 		EBeat Beat = EBeat::Talk;
 	};
 
-	FString Begin(int32 Seed, bool bHasMemo, bool bHasMirror);
+	FString Begin(int32 Seed, bool bHasMemo, bool bHasMirror, const FTowerFloorPhone& InPhone = FTowerFloorPhone::Unanswered());
 	FTurn Prepare(const FString& Question) const;
 	void Commit(const FTurn& Turn, const FString& Question, const FString& Intent, const FString& Spoken);
 	void RecordGift(bool bInBag);
@@ -30,6 +31,7 @@ struct FTowerConversation
 	FString ClueLine() const;
 	bool AcceptReply(const FTurn& Turn, FString& Reply, bool bTeam) const;
 
+	FTowerFloorPhone Location;
 	EVoice Voice = EVoice::Guarded;
 	EGift Gift = EGift::None;
 	int32 Trust = 0;

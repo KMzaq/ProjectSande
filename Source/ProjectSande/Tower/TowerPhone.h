@@ -21,7 +21,7 @@ class UTowerPhone : public UActorComponent
 
 public:
 	UTowerPhone();
-	void Open(int32 Seed, bool bHasMemo, bool bHasMirror, int32 Sanity);
+	void Open(int32 Seed, bool bHasMemo, bool bHasMirror, int32 Sanity, const FTowerFloorPhone& InPhone);
 	void Close();
 	bool Submit(const FString& Text);
 

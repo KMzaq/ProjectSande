@@ -1,6 +1,8 @@
 # ProjectSande · TOWER
 
-언리얼 엔진 5.9 기반의 싱글 플레이 쿼터뷰 탐색 게임입니다. 아파트에서 물자를 찾고, 이상현상에 대처하며, 탐색하던 장소에서 턴제 전투를 진행합니다.
+언리얼 엔진 5.9 기반의 싱글 플레이 쿼터뷰 탐색 게임입니다. 백룸 1층에서 물자를 찾고, 이상현상에 대처하며, 탐색하던 장소에서 턴제 전투를 진행합니다.
+
+[게임 기획서와 에이전트 인계 안내](Docs/Tower/Tower-Design.md) · [공유용 PDF](Docs/Tower/Tower_Design_KO.pdf)에서 설계 의도, 현재 구현과 미정 사항, 시스템별 소스 위치를 확인할 수 있습니다. 이상현상의 숨은 조건과 해결 방법이 포함되어 있습니다.
 
 ## Windows에서 개발 시작하기
 
@@ -25,12 +27,14 @@ git lfs fsck
 .\ue.cmd open
 ```
 
-시작 맵은 `/Game/Tower/Maps/Lvl_Apartment`입니다. 에셋이 들어 있으므로 맵 생성 스크립트를 다시 실행할 필요가 없습니다. 조작과 게임 규칙은 [플레이 가이드](Tower-Guide.md)에 있습니다.
+시작 맵은 `/Game/Tower/Maps/Lvl_Backrooms`입니다. `PlayTower.cmd`로 백룸 1층을, `PlayApartment.cmd`로 기존 테스트 아파트를 열 수 있습니다. 두 맵 모두 에셋이 포함되어 있습니다. 조작은 [플레이 가이드](Tower-Guide.md), 맵 구성은 [백룸 제작 안내](Tools/Backrooms/README.md)를 참고하세요.
+
+[새 층 추가 안내](Docs/Tower/Adding-Floors.md)에 층 설정 등록 예시와 방, 물자, 적, 이상현상을 선택하는 방법을 정리했습니다.
 
 ## 함께 작업하기
 
 1. 쓰기 권한이 있으면 최신 `main`에서 기능별 브랜치를 만드세요. 외부 기여자는 포크에서 작업한 뒤 Pull Request를 열 수 있습니다.
-2. 맵과 블루프린트는 자동 병합하기 어렵습니다. 같은 파일을 수정하기 전에 작업자를 정하고 필요하면 `git lfs lock Content/Tower/Maps/Lvl_Apartment.umap`으로 잠그세요. 병합 후에는 `git lfs unlock`에 같은 경로를 지정하세요.
+2. 맵과 블루프린트는 자동 병합하기 어렵습니다. 같은 파일을 수정하기 전에 작업자를 정하고 필요하면 `git lfs lock Content/Tower/Maps/Lvl_Backrooms.umap`으로 잠그세요. 병합 후에는 `git lfs unlock`에 같은 경로를 지정하세요.
 3. 에셋의 이동과 이름 변경은 에디터에서 진행하세요. 변경된 참조, 외부 액터와 오브젝트 파일도 함께 커밋하세요.
 4. 커밋 전 `git status`, `git diff --cached`, `git lfs status`를 확인하세요. 브랜치를 푸시한 뒤 PR에 변경한 맵, 테스트 결과와 확인할 부분을 적으세요.
 

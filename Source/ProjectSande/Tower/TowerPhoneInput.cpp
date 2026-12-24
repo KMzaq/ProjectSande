@@ -92,7 +92,7 @@ FTowerPhoneInput::EProof FTowerPhoneInput::AskedProof(const FString& Line)
 	return TowerPhoneInput::Has(Tail, Ask) && !TowerPhoneInput::Has(Question, Other) ? Subject : EProof::None;
 }
 
-FTowerPhoneInput FTowerPhoneInput::Read(const FString& Text, EProof AskedAbout)
+FTowerPhoneInput FTowerPhoneInput::Read(const FString& Text, EProof AskedAbout, const FString& ExitLabel)
 {
 	using namespace TowerPhoneInput;
 	FTowerPhoneInput Result;
@@ -149,7 +149,8 @@ FTowerPhoneInput FTowerPhoneInput::Read(const FString& Text, EProof AskedAbout)
 	static const FRegexPattern Topic(TEXT("계단|시계|비상벨|녹음기|청취|탈출|출구|도망|괴물|빠져나|나가는|나갈|어떻게나가|피하|피할|유인|단서"));
 	static const FRegexPattern Request(TEXT("[?？]|어떻게|어디|어딘|방법|는법|을법|알려|가르쳐|도움|좀줘|은요$"));
 	static const FRegexPattern Plea(TEXT("도와(?:줘|주세|줄래|주시|주실)|살려(?:줘|주)|나가려면|escape|stairs|lure"));
-	Result.bAsksWay = !Result.bDenied && !Has(S, Refusal) && (Has(S, Plea) || (Has(S, Topic) && Has(S, Request)));
+	const bool bRoute = Has(S, Topic) || (!ExitLabel.IsEmpty() && S.Contains(ExitLabel.Replace(TEXT(" "), TEXT(""))));
+	Result.bAsksWay = !Result.bDenied && !Has(S, Refusal) && (Has(S, Plea) || (bRoute && Has(S, Request)));
 
 	static const FRegexPattern LastWords(TEXT("죽기전|내가죽으면|내가죽어도|마지막으로|마지막소원|유언|후회|미련"));
 	static const FRegexPattern Personal(TEXT("엄마|아빠|어머니|아버지|가족|동생|누나|친구|내아이|내가족|고향|집에|약속|사랑한|전해줘"));

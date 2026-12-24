@@ -1,11 +1,18 @@
 #!/bin/sh
 set -eu
-if command -v cygpath >/dev/null 2>&1; then
-    for engine in "${UE_ROOT:-}" "$HOME/Epic Games/UE_5.9" "${PROGRAMFILES:-C:/Program Files}/Epic Games/UE_5.9"; do
-        [ -n "$engine" ] || continue
-        py="$(cygpath -u "$engine")/Engine/Binaries/ThirdParty/Python3/3.13/Win64/python.exe"
-        if [ -f "$py" ]; then exec "$py" -I -B Tools/check_public_git.py; fi
-    done
-fi
-if command -v python3 >/dev/null 2>&1; then exec python3 -I -B Tools/check_public_git.py; fi
-exec python -I -B Tools/check_public_git.py
+# GitHub Desktop ships sh without cygpath. Both Git shells accept C:/ paths.
+for engine in "${UE_ROOT:-}" "${HOME:-}/Epic Games/UE_5.9" "${USERPROFILE:-}/Epic Games/UE_5.9" "${PROGRAMFILES:-C:/Program Files}/Epic Games/UE_5.9"; do
+    [ -n "$engine" ] || continue
+    root=$(printf '%s' "$engine" | tr '\\' '/')
+    py="$root/Engine/Binaries/ThirdParty/Python3/3.13/Win64/python.exe"
+    if [ -f "$py" ]; then exec "$py" -I -B Tools/check_public_git.py; fi
+done
+
+# A WindowsApps alias can be on PATH even if Python isn't installed.
+for py in python3 python; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -I -B -c 'import sys; sys.exit(sys.version_info.major != 3)' >/dev/null 2>&1; then
+        exec "$py" -I -B Tools/check_public_git.py
+    fi
+done
+echo "Commit blocked: set UE_ROOT to your UE 5.9 installation or install Python 3 to run Tools/check_public_git.py." >&2
+exit 1

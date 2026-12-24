@@ -5,87 +5,47 @@
 #include "TowerPhone.h"
 #include "TowerPieces.h"
 
-namespace TowerEvents
-{
-	enum class EIncident { Call, Watcher, Intercom, Reflection };
-	struct FIncident
-	{
-		EIncident Event;
-		float Chance;
-		float Distress;
-		const TCHAR* Text;
-	};
-	// In descending priority; at most one new incident announces itself per frame.
-	constexpr FIncident Table[] = {
-		{EIncident::Watcher, 1.f, 6, TEXT("청취자   /   계단 앞에 눈이 없는 형체가 있다.")},
-		{EIncident::Call, 1.f, 4, TEXT("울리는 전화   /   103호 안에서 전화벨이 들린다.")},
-		{EIncident::Reflection, .72f, 8, TEXT("남겨진 잔상   /   106호 안에 내 그림자가 서 있다.")},
-		{EIncident::Intercom, .62f, 2, TEXT("안내 방송   /   두 번째 종이 울릴 때까지 멈추세요.")}
-	};
-}
-
 void UTowerRun::StepEvents(float Delta, float Walked)
 {
-	using namespace TowerEvents;
-	const FVector P = LastFeet;
-	const bool bHall = FMath::Abs(P.X) < 190.;
-	for (const FIncident& Incident : Table)
+	const FTowerFloor& Floor = GetFloor();
+	const FTowerEventContext Context{LastFeet, Distance, Sanity, Floor.IsHall(LastFeet)};
+	for (const FTowerIncident& Incident : Floor.Incidents)
 	{
-		bool bTriggered = false;
-		switch (Incident.Event)
+		if (!Incident.Eligible || !Incident.Eligible(Context)) continue;
+		switch (Incident.Kind)
 		{
-		case EIncident::Watcher:
-			if (!bWatcher && P.Y >= 400.)
-			{
-				Foes()->WakeListener();
-				bWatcher = true;
-				bTriggered = true;
-			}
+		case ETowerIncident::Watcher:
+			if (bWatcher || !Floor.Encounter.Listener.IsSet()) continue;
+			Foes()->WakeListener();
+			bWatcher = true;
 			break;
-		case EIncident::Call:
-			if (!bAnswered && !bRinging && (P.Y > -350. || Distance > 2400.))
-			{
-				bRinging = true;
-				bTriggered = true;
-			}
+		case ETowerIncident::Call:
+			if (bAnswered || bRinging) continue;
+			bRinging = true;
 			break;
-		case EIncident::Reflection:
-			if (!bRiftRolled && P.X > 235 && P.Y > 540 && P.Y < 1550)
-			{
-				bRiftRolled = true;
-				if (Bag.Has(ETowerItem::Mirror) || Sanity < 55 || Dice.FRand() < Incident.Chance)
-				{
-					Put(ETowerSpot::Rift, {635,990,1}, TEXT("Distortion"));
-					bTriggered = true;
-				}
-			}
+		case ETowerIncident::Reflection:
+			if (bRiftRolled) continue;
+			bRiftRolled = true;
+			if (!Bag.Has(ETowerItem::Mirror) && Sanity >= 55 && Dice.FRand() >= Incident.Chance) continue;
+			Put(ETowerSpot::Rift, Incident.Spawn, TEXT("Distortion"), {}, 180.f);
 			break;
-		case EIncident::Intercom:
-			if (!bRuleRolled && !InFight() && bHall && Distance > 1200. && P.Y < 350 &&
-				(Sanity < 74 || P.Y > -250.))
-			{
-				bRuleRolled = true;
-				if (Dice.FRand() < Incident.Chance)
-				{
-					PC->CancelMove();
-					RuleTime = 4.8f;
-					RuleReady = Time + .8f;
-					bQuiet = true;
-					bTriggered = true;
-				}
-			}
+		case ETowerIncident::Intercom:
+			if (bRuleRolled || InFight()) continue;
+			bRuleRolled = true;
+			if (Dice.FRand() >= Incident.Chance) continue;
+			PC->CancelMove();
+			RuleTime = 4.8f;
+			RuleReady = Time + .8f;
+			bQuiet = true;
 			break;
 		}
-		if (bTriggered)
-		{
-			AdjustSanity(-Incident.Distress);
-			GlitchTime = .9f;
-			Sound(Incident.Event == EIncident::Intercom ? 3 : 5);
-			const bool bUnseen = Incident.Event == EIncident::Watcher && Foes()->Listener()
-				&& !PC->IsPointVisible(Foes()->Listener()->GetActorLocation());
-			Notice(bUnseen ? TEXT("계단 쪽에서 낯선 소리가 들린다.") : Incident.Text, true);
-			break;
-		}
+		AdjustSanity(-Incident.Distress);
+		GlitchTime = .9f;
+		Sound(Incident.Kind == ETowerIncident::Intercom ? 3 : 5);
+		const bool bUnseen = Incident.Kind == ETowerIncident::Watcher && Foes()->Listener()
+			&& !PC->IsPointVisible(Foes()->Listener()->GetActorLocation());
+		Notice(bUnseen ? Floor.Text.UnseenListener : Incident.Notice, true);
+		break;
 	}
 
 	if (bRinging)
@@ -94,7 +54,8 @@ void UTowerRun::StepEvents(float Delta, float Walked)
 		if (RingTime <= 0)
 		{
 			RingTime = 6.4f;
-			Sound(2, P.X < -190 && P.Y > 520 ? 1.f : .34f);
+			const bool bNearby = !Floor.PhoneRoom.IsEmpty() && PC->GetSight().CurrentRoomId() == Floor.PhoneRoom;
+			Sound(2, bNearby ? 1.f : .34f);
 		}
 	}
 	if (RuleTime > 0 && !InFight())
@@ -126,15 +87,14 @@ void UTowerRun::StepEvents(float Delta, float Walked)
 	{
 		bMetListener = true;
 		++Solved;
-		Notice(InFight() ? TEXT("울리는 소리를 따라 발소리가 멀어진다.")
-			: TEXT("청취자가 소리를 따라 자리를 비웠다. 지금 계단으로!"), true);
+		Notice(InFight() ? FString(TEXT("울리는 소리를 따라 발소리가 멀어진다.")) : Floor.Text.ListenerMoved, true);
 	}
-	if (bAnswered && !bWalkerAwake && Foes()->Walker() && bHall)
+	if (bAnswered && !bWalkerAwake && Foes()->Walker() && Context.bInHall && !Floor.WakeDoorAfterCall.IsEmpty())
 	{
 		bWalkerAwake = true;
-		PC->Sight->OpenRoom(TEXT("104"));
+		PC->Sight->OpenRoom(Floor.WakeDoorAfterCall);
 		Foes()->WakeWalker();
-		Notice(TEXT("104호에서 문이 열리는 소리가 들렸다."), true);
+		Notice(Floor.Text.WalkerAwake, true);
 	}
 	UpdateModels();
 }
@@ -163,7 +123,7 @@ void UTowerRun::Noise(FVector Point, float Seconds, ETowerItem Kind)
 	Foes()->Noise(Point, Seconds);
 	Sound(Kind == ETowerItem::Recorder ? 6 : 3);
 	Notice(Kind == ETowerItem::Recorder ? TEXT("녹음된 발소리가 들린다.") :
-		Kind == ETowerItem::Alarm ? TEXT("알람시계가 울리기 시작했다.") : TEXT("복도에 비상벨이 울린다."));
+		Kind == ETowerItem::Alarm ? TEXT("알람시계가 울리기 시작했다.") : *GetFloor().Text.Bell);
 }
 
 void UTowerRun::DismissRift(bool bReflected)
@@ -189,7 +149,7 @@ void UTowerRun::ResolvePhone()
 	bKnow = true;
 	++Solved;
 	AdjustSanity(7);
-	Notice(TEXT("전화 단서   /   계단에서 떨어진 바닥에 소리를 내면 청취자가 움직인다."), true);
+	Notice(GetFloor().Text.PhoneClue, true);
 }
 
 void UTowerRun::HangUp()
@@ -220,6 +180,11 @@ void UTowerRun::HangUp()
 	{
 		for (FTowerSpot& Spot : Spots)
 			if (Spot.Type == ETowerSpot::Phone) Spot.bDone = true;
+		if (!GetFloor().Encounter.Walker.IsSet())
+		{
+			Notice(TEXT("끊긴 전화   /   수화기 너머가 조용해졌다."), true);
+			return;
+		}
 		bWalkerAwake = true;
 		GlitchTime = 1.f;
 		Foes()->ProvokeFromPhone();
@@ -239,11 +204,11 @@ FString UTowerRun::Goal() const
 		return TEXT("공격하거나 엄폐해 추적을 따돌려라");
 	}
 	if (RuleTime > 0) return TEXT("두 번째 종까지 움직이지 마라");
-	if (Foes()->IsLured() && !Foes()->ExitBlocked()) return TEXT("복도 끝을 돌아 비상계단을 이용하라");
-	if (bWatcher && bKnow) return TEXT("계단에서 먼 곳에 소리를 내라");
-	if (bRinging) return TEXT("103호에서 울리는 전화를 받거나 계단을 찾아라");
-	if (bWatcher) return TEXT("청취자가 막은 계단을 통과할 방법을 찾아라");
-	if (bKnow) return TEXT("복도 화살표를 따라 비상계단으로 가라");
-	if (Collected > 0) return TEXT("102호를 조사하고 비상계단을 찾아라");
-	return TEXT("주변 물자를 챙기고 101호를 나가라");
+	const FTowerFloorText& Text = GetFloor().Text;
+	if (Foes()->IsLured() && !Foes()->ExitBlocked()) return Text.EscapeGoal;
+	if (bWatcher && bKnow) return Text.LureGoal;
+	if (bRinging) return Text.RingGoal;
+	if (bWatcher) return Text.BlockedGoal;
+	if (bKnow) return Text.KnownGoal;
+	return Collected > 0 ? Text.SearchGoal : Text.InitialGoal;
 }

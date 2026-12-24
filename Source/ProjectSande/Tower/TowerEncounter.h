@@ -6,6 +6,7 @@
 
 class ATowerPlayerController;
 class UTowerPieces;
+struct FTowerFloorEncounter;
 
 // Advanced by the game after sight updates. No independent ticks or world timers
 // run while the phone, pause screen or player's combat turn holds the simulation.
@@ -90,7 +91,7 @@ private:
 	bool WalkerSees(float Range) const;
 	bool ListenerDetects() const;
 	bool Hears(AActor* Actor, FVector Point, float Reach, FTrail* Detour = nullptr) const;
-	void CombatNoise(FVector Point, float Reach, EStimulus Kind = EStimulus::Other, double DoorOffset = 0.);
+	void CombatNoise(FVector Point, float Reach, EStimulus Kind = EStimulus::Other, const FBox2D* Portal = nullptr);
 	void UpdateContact();
 	void EnterCombat(EOpening Reason);
 	void Disengage(bool bEscape);
@@ -106,6 +107,7 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UTowerPieces> Art;
 
+	const FTowerFloorEncounter* Placement = nullptr;
 	TWeakObjectPtr<AActor> Roamer;
 	TWeakObjectPtr<AActor> Sentry;
 	FTrail RoamTrail;
@@ -118,7 +120,7 @@ private:
 	float SoundRemaining = 0.f;
 	float IdleRemaining = 0.f;
 	float Elapsed = 0.f;
-	bool bGoingLeft = false;
+	bool bTowardStart = false;
 
 	bool bCombat = false;
 	bool bEnemyTurn = false;
