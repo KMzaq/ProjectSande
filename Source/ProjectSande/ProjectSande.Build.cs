@@ -24,7 +24,7 @@ public class ProjectSande : ModuleRules
 			"Slate"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] { "SlateCore", "RHI", "HTTP", "Json" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "SlateCore", "RHI", "HTTP", "Json", "WorldScan" });
 
 		PublicIncludePaths.AddRange(new string[] {
 			"ProjectSande",

@@ -2,6 +2,7 @@
 
 #if !UE_BUILD_SHIPPING
 
+#include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
@@ -16,7 +17,9 @@
 #include "Tower/TowerPhone.h"
 #include "Tower/TowerRun.h"
 #include "Tower/TowerSightComponent.h"
+#include "WorldScanComponent.h"
 #include "UnrealClient.h"
+#include "UObject/Package.h"
 
 // -game -TowerRunTest [-TowerOffline | -TowerLLMTest] [-TowerCapture] [-TowerDeathTest]
 // -TowerOffline -TowerRetryTest exercises GPT recovery without a real HTTP request.
@@ -150,23 +153,60 @@ namespace TowerRunTest
 		Strike, Victory, Room102, Room103, Dial, Reply, Offer, HangUp, Warning, AttackCall, Hall, Approach, Alarm, Lure, Stairs,
 		Exit, Confirm, Clear, Defeat, Death, Opening, FollowStrike, Transition, Skip, Join, Cover, Hide, Pursuit, Reacquire,
 		Withdraw, Escape, AlarmEntry, LastOpponent, BreakAway, Finish, Done,
-		Tactics, ViewShove, SneakOut, WalkBack, Footsteps, BackToStart, CrossHall, Revisit104, Deep104
+		Tactics, ViewShove, SneakOut, WalkBack, Footsteps, BackToStart, CrossHall, Revisit104, Deep104,
+		Scan, ScanHold, StrikeResolve, JoinedHit, JoinedPause, JoinedResolve, AlarmKill, ShoveTravel,
+		PaidApproach, ShowApproach, ClickApproach, CancelPaid, ResumePaid, DashSetup, DashPrepare, DashReply,
+		DashRelease, DashCheck, WallPush, WallImpact, DazedThrow, Retrieve, FinalNoise, FinalFall, FreeWalk
+	};
+	enum class EDashCase { Direct, Guard, Dodge, Door, Flash, Push, Wall, LastHit };
+
+	// Only reposition a display actor for the synchronous scan. Never let a
+	// test placement carry over to the following AI tick or screenshot.
+	struct FScopedScanPlacement
+	{
+		AActor& Actor;
+		const FVector Original;
+		const bool bHidden;
+
+		explicit FScopedScanPlacement(AActor& InActor)
+			: Actor(InActor), Original(InActor.GetActorLocation()), bHidden(InActor.IsHidden()) {}
+
+		bool HideAt(FVector At)
+		{
+			if (!Actor.SetActorLocation(At)) return false;
+			Actor.SetActorHiddenInGame(true);
+			return true;
+		}
+
+		~FScopedScanPlacement()
+		{
+			Actor.SetActorLocation(Original);
+			Actor.SetActorHiddenInGame(bHidden);
+		}
 	};
 
 	struct FScenario
 	{
 		TWeakObjectPtr<ATowerPlayerController> Owner;
+		FString Map;
+		bool bBackrooms = false;
 		EStep Step = EStep::Title;
 		float Age = 0.f;
 		float Elapsed = 0.f;
 		double SentAt = 0.;
 		int32 PreviousHP = 0;
+		int32 AttackHP = 0;
+		int32 AttackAP = 0;
+		EDashCase DashCase = EDashCase::Direct;
+		FVector PushEnd = FVector::ZeroVector;
+		FVector ApproachStart = FVector::ZeroVector;
 		float PreviousSanity = 0.f;
 		int32 Cells = 0;
 		TArray<FString> Attempts;
 		TArray<FString> Contexts;
 		bool bModel = false;
 		bool bListenerActed = false;
+		bool bCapturedFall = false;
 		FVector LastHeard = FVector::ZeroVector;
 
 		void Next(EStep NextStep)
@@ -178,7 +218,7 @@ namespace TowerRunTest
 		void Capture(const TCHAR* Name) const
 		{
 			if (!FParse::Param(FCommandLine::Get(), TEXT("TowerCapture"))) return;
-			const FString Dir = FPaths::ProjectSavedDir() / TEXT("AgentTools/Run");
+			const FString Dir = FPaths::ProjectSavedDir() / (bBackrooms ? TEXT("AgentTools/RunBackrooms") : TEXT("AgentTools/Run"));
 			IFileManager::Get().MakeDirectory(*Dir, true);
 			FScreenshotRequest::RequestScreenshot(Dir / Name, true, false, false, FIntRect(), true);
 		}
@@ -191,6 +231,7 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 	using Page = ETowerPage;
 	using Item = ETowerItem;
 	using Action = ETowerAction;
+	using HeroPose = TowerMotion::EHeroPose;
 	static const bool bDeath = FParse::Param(FCommandLine::Get(), TEXT("TowerDeathTest"));
 	static const bool bLLM = FParse::Param(FCommandLine::Get(), TEXT("TowerLLMTest"));
 	static const bool bOffline = FParse::Param(FCommandLine::Get(), TEXT("TowerOffline"));
@@ -201,6 +242,9 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 	{
 		Test = FScenario();
 		Test.Owner = &PC;
+		Test.Map = UWorld::RemovePIEPrefix(PC.GetWorld()->GetOutermost()->GetName());
+		Test.bBackrooms = Test.Map == TEXT("/Game/Tower/Maps/Lvl_Backrooms");
+		UE_LOG(LogProjectSande, Display, TEXT("TOWER_RUN_TEST START map=%s"), *Test.Map);
 		PC.SimulatedPointer = FVector2D(-10000, -10000);
 	}
 	if (Test.Step == EStep::Done) return;
@@ -220,7 +264,7 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 	// HTTP uses wall time. A headless game can advance much faster than the inference service.
 	if (Test.Step != EStep::Reply && Test.Step != EStep::Offer) Test.Elapsed += DeltaSeconds;
 	Test.Age += DeltaSeconds;
-	if (Test.Elapsed > 55.f) return Fail(TEXT("timeout"));
+	if (Test.Elapsed > 90.f) return Fail(TEXT("timeout"));
 	if (!PC.GetPawn() || FScreenshotRequest::IsScreenshotRequested()) return;
 
 	auto Checkpoint = [&](double X, double Y, EStep Next)
@@ -310,6 +354,7 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		return true;
 	};
 
+	const FVector ScanWalker(0, -1040, 0);
 	switch (Test.Step)
 	{
 	case EStep::Title:
@@ -332,7 +377,13 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		if (Run.Page != Page::Explore || !Run.CanWalk() || !Enemy.Walker() || !Enemy.Walker()->IsHidden())
 			return Fail(TEXT("initial exploration or hidden walker"));
 		if (!FMath::IsNearlyEqual(Run.Sanity, 100.f)) return Fail(TEXT("sanity at spawn"));
-		if (const auto* Link = PC.GetSight().FindLink(TEXT("104")); !Link || Link->bConnected ||
+		if (Test.bBackrooms)
+		{
+			if (PC.GetSight().FindLink(TEXT("104")) || PC.WasPointSeen({1970,-1245,1}) ||
+				Run.Spots.FilterByPredicate([](const FTowerSpot& Spot) { return Spot.Type == ETowerSpot::Fixture; }).Num() != 4)
+				return Fail(TEXT("Backrooms 104 should be continuous with four fixtures"));
+		}
+		else if (const auto* Link = PC.GetSight().FindLink(TEXT("104")); !Link || Link->bConnected ||
 			PC.WasPointSeen(Link->ToFloor({840, 65, 1}))) return Fail(TEXT("104 should start disconnected"));
 		Test.Capture(TEXT("Explore.png"));
 		Test.Next(EStep::Supply);
@@ -354,10 +405,64 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		if (Run.Page == Page::Explore) Run.Act(Action::Bag);
 		if (Run.Page != Page::Pack || Run.CanWalk()) return Fail(TEXT("bag"));
 		Test.Capture(TEXT("Pack.png"));
+		Test.Next(EStep::Scan);
+		break;
+	case EStep::Scan:
+	{
+		UWorldScanComponent& Scanner = *PC.GetWorldScan();
+		const int32 Hidden = Run.Spots.IndexOfByPredicate([](const FTowerSpot& S) { return S.Loot.Contains(Item::Memo); });
+		if (Count(Item::Scanner) != 1 || Hidden == INDEX_NONE || Run.SpotVisible(Hidden))
+			return Fail(TEXT("scanner and hidden drawer fixture"));
+		const FVector Probe = Run.Spots[Hidden].Ground;
+		const bool bSeen = PC.WasPointSeen(Probe);
+		const uint32 Blockers = PC.GetSight().GetBlockerRevision();
+		const int32 Points = Run.AP;
+		// Seeded patrols may be outside 12 m. Sample the walker just beyond
+		// the closed 101 door, then restore its patrol before the next tick.
+		AActor* Walker = Enemy.Walker();
+		if (!Walker || Enemy.WalkerHP() <= 0 || !Walker->IsHidden() || Enemy.HasListener() ||
+			PC.IsPointVisible(ScanWalker) || PC.WasPointSeen(ScanWalker) ||
+			FVector::Dist2D(PC.GetNavAgentLocation(), ScanWalker) > Scanner.RadiusCm)
+			return Fail(TEXT("hidden walker scan setup"));
+		FScopedScanPlacement Patrol{*Walker};
+		if (!Patrol.HideAt(ScanWalker)) return Fail(TEXT("walker scan placement"));
+		Select(Item::Scanner);
+		Run.Act(Action::Use);
+		if (Count(Item::Scanner) || Run.Page != Page::Explore || Run.AP != Points ||
+			!Scanner.IsScanning() || Scanner.SegmentCount() <= 0)
+			return Fail(TEXT("scan activation or exploration charge"));
+		if (Scanner.MonsterCount() != 1 || !Scanner.HasMonsterAt(ScanWalker))
+			return Fail(TEXT("missing hidden walker snapshot"));
+		if (Run.SpotVisible(Hidden) || PC.IsPointVisible(Probe) || PC.WasPointSeen(Probe) != bSeen ||
+			PC.GetSight().GetBlockerRevision() != Blockers || !Walker->IsHidden() ||
+			PC.IsPointVisible(ScanWalker) || PC.WasPointSeen(ScanWalker) || Run.PlanAttack().Enemy.IsValid())
+			return Fail(TEXT("scan changed sight, memory or blockers"));
+		if (!Run.Bag.Add(Item::Scanner)) return Fail(TEXT("scan repeat fixture"));
+		Select(Item::Scanner);
+		Run.Act(Action::Use);
+		if (Run.Page != Page::Pack || Count(Item::Scanner) != 1 || Run.AP != Points)
+			return Fail(TEXT("duplicate scan consumed charge"));
+		Run.Bag.Take(Item::Scanner);
+		CloseMenu();
+		Test.Next(EStep::ScanHold);
+		break;
+	}
+	case EStep::ScanHold:
+		if (Test.Age < 1.1f) break;
+		if (!PC.GetWorldScan()->IsScanning() || !Enemy.Walker() || !Enemy.Walker()->IsHidden() ||
+			PC.GetWorldScan()->MonsterCount() != 1 || !PC.GetWorldScan()->HasMonsterAt(ScanWalker) ||
+			PC.GetWorldScan()->HasMonsterAt(Enemy.Walker()->GetActorLocation()) ||
+			PC.IsPointVisible(ScanWalker) || PC.WasPointSeen(ScanWalker) || Run.CanAttack())
+			return Fail(TEXT("scan tracked or revealed a hidden walker"));
+		Test.Capture(TEXT("WorldScan.png"));
 		Test.Next(EStep::Items);
 		break;
 	case EStep::Items:
 	{
+		PC.GetWorldScan()->CancelScan();
+		if (PC.GetWorldScan()->IsScanning() || PC.GetWorldScan()->SegmentCount() ||
+			PC.GetWorldScan()->MonsterCount() || PC.GetWorldScan()->HasMonsterAt(ScanWalker))
+			return Fail(TEXT("scan cancellation"));
 		// Inject consumables so shuffled drops cannot skip either inventory path.
 		Run.AdjustSanity(-45.f);
 		const float Before = Run.Sanity;
@@ -412,7 +517,7 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 	case EStep::Fight:
 		if (Run.InTransition() || (bDeath && Enemy.EnemyTurn()) || Test.Age < .6f) break;
 		if (!Run.InFight() || Enemy.EnemyTurn() || !Enemy.WalkerJoined() || !Enemy.Walker() || Enemy.Walker()->IsHidden()
-			|| Enemy.TurnNumber() != 1 || Run.AP != 10 || !Run.CanWalk())
+			|| Enemy.TurnNumber() != 1 || Run.AP != 6 || Run.BaseRemaining() != 400.f || !Run.CanWalk())
 			return Fail(TEXT("first player turn"));
 		if (bDeath && Run.HP != Test.PreviousHP - 16) return Fail(TEXT("phone counterattack must hit once"));
 		if (!bDeath && Run.HP != Test.PreviousHP) return Fail(TEXT("damage before ordinary player turn"));
@@ -422,10 +527,17 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		{
 			if (UNavigationSystemV1::IsNavigationBeingBuiltOrLocked(&PC)) break;
 			const auto* Link = PC.GetSight().FindLink(TEXT("104"));
-			if (!Link || !Link->bConnected || PC.GetSight().InLinkedSpace()) return Fail(TEXT("104 connection"));
-			const FVector Across = Link->ToFloor({150, 0, 0});
+			if (PC.GetSight().InLinkedSpace() || (Test.bBackrooms ? Link != nullptr : !Link || !Link->bConnected))
+				return Fail(TEXT("104 connection"));
+			// Backrooms has a full-height partition at x=1200 in the same room.
+			const FVector Across = Test.bBackrooms ? FVector(1080,-1040,0) : Link->ToFloor({150, 0, 0});
 			const float Cm = PC.RouteLength(Across);
-			if (FMath::Abs(Cm - 940.f) > 12.f || Run.PathCost(Cm) != 10 || Run.AP != 10)
+			UE_LOG(LogProjectSande, Display, TEXT("TOWER_104_ROUTE map=%s target=%s visible=%d length=%.2f cost=%d"),
+				*Test.Map, *Across.ToString(), int32(PC.IsPointVisible(Across)), Cm, Run.PathCost(Cm));
+			// Compare with the measured navigation route, including corner offsets,
+			// rather than the straight-line distance through the room.
+			if (FMath::Abs(Cm - (Test.bBackrooms ? 713.f : 952.f)) > 12.f ||
+				Run.PathCost(Cm) != (Test.bBackrooms ? 4 : 6) || Run.AP != 6)
 				return Fail(TEXT("104 combat movement quote"));
 			UTowerEncounter::FTrail Trail;
 			Enemy.Plan(Trail, Enemy.Walker()->GetActorLocation(), Across);
@@ -443,7 +555,7 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		break;
 	case EStep::Stun:
 		if (Test.Age < .4f) break;
-		if (Run.AP != 7 || Count(Item::Cell) != Test.Cells - 1 || Enemy.StunTurns() != 1)
+		if (Run.AP != 3 || Count(Item::Cell) != Test.Cells - 1 || Enemy.StunTurns() != 1)
 			return Fail(TEXT("flashlight cost or stun"));
 		Test.Capture(TEXT("Stun.png"));
 		Test.Next(EStep::EndTurn);
@@ -454,43 +566,102 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		break;
 	case EStep::Recovery:
 		if (Enemy.EnemyTurn() || Test.Age < .2f) break;
-		if (Enemy.TurnNumber() != 2 || !Enemy.IsDazed() || Run.HP != Test.PreviousHP || Run.AP != 10)
+		if (Enemy.TurnNumber() != 2 || !Enemy.IsDazed() || Run.HP != Test.PreviousHP || Run.AP != 6)
 			return Fail(TEXT("stun recovery"));
 		if (!Enemy.Walker()) return Fail(TEXT("walker lost"));
-		if (FVector::Dist2D(PC.GetNavAgentLocation(), Enemy.Walker()->GetActorLocation()) > 170.
-			&& !PC.MoveToFloor(Enemy.Walker()->GetActorLocation() - FVector(120, 0, 0)))
-			return Fail(TEXT("combat movement"));
+		// The straight 104 lane extends through the connected interior. Cancel after
+		// the free 4 m, then retry from the actual stop with the same living target.
+		if (!Enemy.Walker()->SetActorLocation(FVector(1090,-1040,0))) return Fail(TEXT("approach target"));
+		Test.Next(EStep::PaidApproach);
+		break;
+	case EStep::PaidApproach:
+		if (Test.Age < .2f) break;
+		Test.ApproachStart = PC.GetNavAgentLocation();
+		UE_LOG(LogProjectSande, Display, TEXT("TOWER_APPROACH cm=%.2f move=%d attack=%d reason=%s"),
+			Run.AttackPreview().Distance, Run.AttackPreview().MoveAP, Run.AttackPreview().AttackAP, *Run.AttackPreview().Reason);
+		if (!Run.CanAttack() || Run.AttackPreview().MoveAP != 2 || Run.AttackPreview().AttackAP != 4)
+			return Fail(TEXT("approach quote"));
+		if (FParse::Param(FCommandLine::Get(), TEXT("TowerCapture")))
+		{
+			FVector2D Cursor;
+			if (!PC.ProjectWorldLocationToScreen(Enemy.Walker()->GetActorLocation() + FVector(0,0,75), Cursor))
+				return Fail(TEXT("project attack target"));
+			PC.SimulatedPointer = Cursor;
+		}
+		Test.Next(EStep::ShowApproach);
+		break;
+	case EStep::ShowApproach:
+		if (Test.Age < .2f) break;
+		if (FParse::Param(FCommandLine::Get(), TEXT("TowerCapture")))
+		{
+			if (!Run.bHoverEnemy) return Fail(TEXT("attack hover"));
+			Test.Capture(TEXT("Approach.png"));
+		}
+		Test.Next(EStep::ClickApproach);
+		break;
+	case EStep::ClickApproach:
+		if (FParse::Param(FCommandLine::Get(), TEXT("TowerCapture")))
+		{
+			PC.ClickMove();
+			PC.SimulatedPointer = FVector2D(-10000, -10000);
+		}
+		else Run.Act(Action::Attack);
+		if (!PC.IsMovingOnPath() || Run.Busy()) return Fail(TEXT("approach not started"));
+		Test.Next(EStep::CancelPaid);
+		break;
+	case EStep::CancelPaid:
+		if (FVector::Dist2D(PC.GetNavAgentLocation(), Test.ApproachStart) < 445.) break;
+		PC.RightClick();
+		if (PC.IsMovingOnPath() || Run.Busy() || Enemy.WalkerHP() != 60 || Run.AP != 5 || Run.BaseRemaining() != 0.f)
+			return Fail(TEXT("cancel approach charges only actual movement"));
+		Test.Next(EStep::ResumePaid);
+		break;
+	case EStep::ResumePaid:
+		if (Test.Age < .25f) break;
+		if (Enemy.WalkerHP() != 60 || Run.AP != 5 || !Run.CanAttack()) return Fail(TEXT("cancelled attack replayed"));
 		Test.Next(EStep::Strike);
 		break;
 	case EStep::Strike:
-		if (Enemy.EnemyTurn() || PC.IsMovingOnPath() || Test.Age < .3f) break;
+		if (Enemy.EnemyTurn() || Run.Busy() || PC.IsMovingOnPath() || Test.Age < .3f) break;
 		if (Run.AP < 4)
 		{
 			Run.Act(Action::EndTurn);
 			break;
 		}
 		{
-			const int32 Health = Enemy.WalkerHP();
-			const int32 Points = Run.AP;
+			Test.AttackHP = Enemy.WalkerHP();
+			Test.AttackAP = Run.AP;
 			Run.Act(Action::Attack);
-			if (Enemy.WalkerHP() != Health - 20 || (Enemy.Walker() && Run.AP != Points - 4))
-				return Fail(TEXT("strike cost or damage"));
-			Test.Next(Enemy.Walker() ? EStep::Strike : EStep::Victory);
+			if (Enemy.WalkerHP() != Test.AttackHP || (!Run.Busy() && !PC.IsMovingOnPath()))
+				return Fail(TEXT("strike skipped approach or anticipation"));
+			Test.Next(EStep::StrikeResolve);
 		}
+		break;
+	case EStep::StrikeResolve:
+		if (PC.IsMovingOnPath() || Run.Busy()) break;
+		if (Enemy.WalkerHP() != Test.AttackHP - 20 ||
+			(Enemy.Walker() && Run.AP != (Test.AttackHP == 60 ? 0 : Test.AttackAP - 4)))
+			return Fail(TEXT("one hit and actual approach price"));
+		Test.Next(Enemy.Walker() ? EStep::Strike : EStep::Victory);
 		break;
 	case EStep::Victory:
 		if (Run.InTransition() || Test.Age < .4f) break;
 		if (Run.InFight() || Enemy.WasEscape() || Enemy.WalkerHP() != 0 || !Run.CanWalk()) return Fail(TEXT("victory"));
 		Test.PreviousSanity = Run.Sanity;
-		Checkpoint(2030, -1040, EStep::Deep104);
+		if (Test.bBackrooms) Checkpoint(2050, -1245, EStep::Deep104);
+		else Checkpoint(2030, -1040, EStep::Deep104);
 		break;
 	case EStep::Deep104:
 	{
-		const int32 Find = Run.Spots.IndexOfByPredicate([](const FTowerSpot& S)
+		const FVector Extra = Test.bBackrooms ? FVector(1970,-1245,1) : FVector(2030,-975,1);
+		const int32 Find = Run.Spots.IndexOfByPredicate([Extra](const FTowerSpot& S)
 		{
-			return S.Type == ETowerSpot::Loose && S.Ground.Equals(FVector(2030, -975, 1), 1.);
+			return S.Type == ETowerSpot::Loose && S.Ground.Equals(Extra, 1.);
 		});
-		if (!PC.GetSight().InLinkedSpace() || !PC.GetSight().AreaName().EndsWith(TEXT("104호")) ||
+		const bool bRoomCorrect = Test.bBackrooms
+			? !PC.GetSight().InLinkedSpace() && PC.GetSight().CurrentRoomId() == TEXT("104")
+			: PC.GetSight().InLinkedSpace() && PC.GetSight().AreaName().EndsWith(TEXT("104호"));
+		if (!bRoomCorrect ||
 			!FMath::IsNearlyEqual(Run.Sanity, Test.PreviousSanity) || !Run.SpotVisible(Find) ||
 			!Run.Spots[Find].Model.IsValid() || Run.Spots[Find].Model->IsHidden() || Run.Nearest() != Find)
 			return Fail(TEXT("104 rear room sanity or pickup"));
@@ -748,13 +919,15 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 	case EStep::Death:
 		if (Test.Age < .5f) break;
 		if (Run.HP > 0 || Run.CanWalk()) return Fail(TEXT("death state"));
+		if (Run.HeroFrame.Kind != HeroPose::Death || Run.HeroFrame.Alpha != 1.f)
+			return Fail(TEXT("missing final death pose"));
 		Test.Capture(TEXT("Death.png"));
 		Test.Next(EStep::Finish);
 		break;
 	case EStep::Opening:
 	{
 		// Use real path following against a scripted patrol step. The first
-		// approach alone will end 2.35 m away and cannot land a strike.
+		// approach alone ends out of reach and cannot land a strike.
 		Enemy.WakeListener();
 		Enemy.IdleRemaining = 8.f;
 		AActor* Walker = Enemy.Walker();
@@ -782,14 +955,20 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 	}
 	case EStep::FollowStrike:
 	{
-		if (!Run.InFight() && PC.IsMovingOnPath() && Test.Age < 5.f) break;
+		if ((Run.Busy() || PC.IsMovingOnPath()) && Test.Age < 7.f) break;
+		UE_LOG(LogProjectSande, Display, TEXT("TOWER_OPENER approach_and_hit=%.2fs"), Test.Age);
 		if (!Run.InFight() || !Run.InTransition() || Run.CanWalk() || Enemy.EnemyTurn() ||
-			!Enemy.WalkerJoined() || Enemy.ListenerJoined() || Enemy.WalkerHP() != 40 || Run.AP != 10)
+			!Enemy.WalkerJoined() || Enemy.ListenerJoined() || Enemy.WalkerHP() != 40 || Run.AP != 6)
+		{
+			UE_LOG(LogProjectSande, Display, TEXT("TOWER_OPENER gap=%.2f moving=%d busy=%d msg=%s"),
+				Enemy.Walker() ? FVector::Dist2D(Enemy.Walker()->GetActorLocation(), PC.GetNavAgentLocation()) : -1.,
+				int32(PC.IsMovingOnPath()), int32(Run.Busy()), *Run.Message);
 			return Fail(TEXT("free opening strike or distant listener"));
+		}
 		Run.Act(Action::Attack);
 		Run.Act(Action::EndTurn);
 		Run.Act(Action::Bag);
-		if (!TacticsBlocked() || Run.Page != Page::Explore || Enemy.WalkerHP() != 40 || Enemy.EnemyTurn() || Run.AP != 10)
+		if (!TacticsBlocked() || Run.Page != Page::Explore || Enemy.WalkerHP() != 40 || Enemy.EnemyTurn() || Run.AP != 6)
 			return Fail(TEXT("input during entry"));
 		Run.Act(Action::Pause);
 		Run.SkipTransition();
@@ -806,7 +985,7 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		break;
 	case EStep::Skip:
 		Run.SkipTransition();
-		if (Run.InTransition() || !Run.CanWalk() || Enemy.TurnNumber() != 1 || Run.AP != 10)
+		if (Run.InTransition() || !Run.CanWalk() || Enemy.TurnNumber() != 1 || Run.AP != 6)
 			return Fail(TEXT("skip entry"));
 		if (!Enemy.Listener() || !Enemy.Listener()->SetActorLocation(FVector(0, PC.GetNavAgentLocation().Y + 900., 0)))
 			return Fail(TEXT("listener setup"));
@@ -822,12 +1001,39 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 			Object.Ground = PC.GetNavAgentLocation() + FVector(0, 400, 0);
 			Run.Interact(Spot(Kind));
 			Object.Ground = Original;
-			if (PC.IsMovingOnPath() || Run.AP != 10 || Run.Page != Page::Explore)
+			if (PC.IsMovingOnPath() || Run.AP != 6 || Run.Page != Page::Explore)
 				return Fail(TEXT("blocked interaction spent AP"));
 		}
 		Run.Act(Action::Attack);
-		if (Enemy.WalkerHP() != 20 || Run.AP != 6 || !Enemy.ListenerJoined() || !Enemy.WalkerJoined())
+		if (!Run.Busy() || Enemy.WalkerHP() != 40 || Run.AP != 6) return Fail(TEXT("early paid impact"));
+		Run.Act(Action::Attack);
+		Run.Act(Action::Bag);
+		Run.Act(Action::EndTurn);
+		if (Run.Page != Page::Explore || Enemy.EnemyTurn() || !TacticsBlocked()) return Fail(TEXT("impact input lock"));
+		Run.Act(Action::Pause);
+		Test.Next(EStep::JoinedPause);
+		break;
+	case EStep::JoinedPause:
+		if (Test.Age < .55f) break;
+		if (Run.HeroFrame.Kind != HeroPose::Attack || Run.HeroFrame.Alpha != 0.f)
+			return Fail(TEXT("attack pose advanced while paused"));
+		if (Run.Page != Page::Pause || Enemy.WalkerHP() != 40 || Run.AP != 6 || !Run.Busy())
+			return Fail(TEXT("paused hit advanced"));
+		Run.Act(Action::Resume);
+		Test.Next(EStep::JoinedHit);
+		break;
+	case EStep::JoinedHit:
+		if (Test.Age < .39f && Enemy.WalkerHP() != 40) return Fail(TEXT("early contact"));
+		if (Enemy.WalkerHP() == 40 && Run.Busy()) break;
+		if (Enemy.WalkerHP() != 20 || Run.AP != 2 || !Enemy.ListenerJoined() || !Enemy.WalkerJoined())
 			return Fail(TEXT("strike cost or noise join"));
+		Test.Capture(TEXT("StrikeContact.png"));
+		Test.Next(EStep::JoinedResolve);
+		break;
+	case EStep::JoinedResolve:
+		if (Run.Busy() || Test.Age < .1f) break;
+		Run.Act(Action::Attack);
+		if (Run.Busy() || Enemy.WalkerHP() != 20 || Run.AP != 2) return Fail(TEXT("extra attack without AP"));
 		Test.Capture(TEXT("Joined.png"));
 		Test.Next(EStep::Tactics);
 		break;
@@ -843,6 +1049,34 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 					return Fail(TEXT("tactics HUD controls"));
 			}
 		}
+		// Check both AP paths, then restore the original shove scenario budget.
+		const int32 BeforeScan = Run.AP;
+		if (!Run.Bag.Add(Item::Scanner)) return Fail(TEXT("combat scan setup"));
+		Select(Item::Scanner);
+		Run.AP = 1;
+		Run.Act(Action::Use);
+		if (Run.AP != 1 || Count(Item::Scanner) != 1 || PC.GetWorldScan()->IsScanning())
+			return Fail(TEXT("scan without AP"));
+		Run.AP = BeforeScan;
+		// Only the listener behind the wall should need a marker. Keep the
+		// visible walker and the following enemy phase in their original places.
+		AActor* Listener = Enemy.Listener();
+		const FVector ScanListener(-650, -1040, 0);
+		if (!Listener || PC.IsPointVisible(ScanListener) || Enemy.Walker()->IsHidden() ||
+			!PC.IsPointVisible(Enemy.Walker()->GetActorLocation()))
+			return Fail(TEXT("combat scan visibility setup"));
+		{
+			FScopedScanPlacement Guard{*Listener};
+			if (!Guard.HideAt(ScanListener)) return Fail(TEXT("listener scan placement"));
+			Run.Act(Action::Use);
+			if (Run.AP != BeforeScan - 2 || Count(Item::Scanner) || !PC.GetWorldScan()->IsScanning())
+				return Fail(TEXT("combat scan cost"));
+			if (PC.GetWorldScan()->MonsterCount() != 1 || !PC.GetWorldScan()->HasMonsterAt(ScanListener) ||
+				PC.GetWorldScan()->HasMonsterAt(Enemy.Walker()->GetActorLocation()) || !Listener->IsHidden())
+				return Fail(TEXT("missing listener marker or duplicated visible walker"));
+		}
+		PC.GetWorldScan()->CancelScan();
+		Run.AP = BeforeScan;
 		if (!Run.Bag.Add(Item::Chalk)) return Fail(TEXT("chalk targeting setup"));
 		Select(Item::Chalk);
 		Run.Act(Action::Use);
@@ -856,27 +1090,53 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		const FVector Wall(138, Hero.Y, 0);
 		if (!Walker->SetActorLocation(Wall) || !Enemy.CanStrike()) return Fail(TEXT("wall shove setup"));
 		Run.Act(Action::Shove);
-		if (Run.AP != 6 || !Walker->GetActorLocation().Equals(Wall, .1)) return Fail(TEXT("blocked shove"));
+		if (Run.AP != 2 || !Walker->GetActorLocation().Equals(Wall, .1)) return Fail(TEXT("blocked shove"));
 		Run.Act(Action::Guard);
 		Run.Act(Action::Guard);
-		if (!Run.bGuarding || Run.AP != 3) return Fail(TEXT("guard cost or stacking"));
+		if (Run.HeroFrame.Kind != HeroPose::Guard || Run.HeroFrame.Alpha != 1.f)
+			return Fail(TEXT("guard pose"));
+		if (!Run.bGuarding || Run.AP != 0 || Run.MoveRemaining() != 400.f || Run.PathCost(400.f) != 0 ||
+			Run.PathCost(401.f) != 1 || !GuardAbsorbsFirstHit(16))
+			return Fail(TEXT("guard mitigation, stacking or free walk at zero AP"));
+		// Independent alternative to guarding: restore the post-hit budget for Q.
+		Run.AP = 2;
 		const FVector Start(Hero.X, Hero.Y - 150., 0);
 		if (!Walker->SetActorLocation(Start) || !Enemy.CanShove()) return Fail(TEXT("clear shove setup"));
+		Test.PushEnd = Start - FVector(0, 200, 0);
+		const auto Push = Enemy.PreviewShove();
+		if (!Push.bValid || Push.Damage || Push.bKnockdown || FVector::Dist2D(Push.End, Test.PushEnd) > 2.)
+			return Fail(TEXT("clear shove prediction"));
 		Run.Act(Action::Shove);
-		if (Run.AP != 1 || Enemy.WalkerHP() != 20 || Enemy.CanShove() ||
-			FVector::Dist2D(Walker->GetActorLocation(), Start - FVector(0, 200, 0)) > 2.)
+		if (Run.AP != 0 || !Run.Busy() || !Walker->GetActorLocation().Equals(Start, .1))
+			return Fail(TEXT("shove should animate"));
+		if (Run.HeroFrame.Kind != HeroPose::Shove || Run.HeroFrame.Alpha != 0.f ||
+			!Run.HeroFrame.Direction.Equals((Start - Hero).GetSafeNormal2D(), .001))
+			return Fail(TEXT("shove pose or facing"));
+		Test.Next(EStep::ShoveTravel);
+		break;
+	}
+	case EStep::ShoveTravel:
+		if (Run.Busy())
+		{
+			if (Run.HeroFrame.Kind != HeroPose::Shove ||
+				!FMath::IsNearlyEqual(Run.HeroFrame.Alpha, Enemy.Motion.Age / TowerMotion::ShoveDuration))
+				return Fail(TEXT("shove pose clock"));
+			break;
+		}
+		if (Run.HeroFrame.Kind != HeroPose::None) return Fail(TEXT("stale shove pose"));
+		if (!Enemy.Walker() || Run.AP != 0 || Enemy.WalkerHP() != 20 || Enemy.CanShove() ||
+			FVector::Dist2D(Enemy.Walker()->GetActorLocation(), Test.PushEnd) > 2.)
 			return Fail(TEXT("shove distance, damage or cost"));
 		PC.bTestTacticalView = true;
 		Test.Next(EStep::ViewShove);
 		break;
-	}
 	case EStep::ViewShove:
 		if (Test.Age < .4f) break;
-		if (!PC.TacticalView() || Run.AP != 1 || !Run.bGuarding) return Fail(TEXT("tactical view changed turn"));
+		if (!PC.TacticalView() || Run.AP != 0 || Run.bGuarding) return Fail(TEXT("tactical view changed turn"));
 		Run.Act(Action::Guard);
 		Run.Act(Action::Shove);
-		if (Run.AP != 1 || !Run.bGuarding) return Fail(TEXT("out of budget actions"));
-		Test.Capture(TEXT("GuardAndShove.png"));
+		if (Run.AP != 0 || Run.bGuarding || Run.Busy()) return Fail(TEXT("out of budget actions"));
+		Test.Capture(TEXT("Shove.png"));
 		Test.Next(EStep::Cover);
 		break;
 	case EStep::Cover:
@@ -892,7 +1152,6 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		Run.Act(Action::EndTurn);
 		if (!Enemy.EnemyTurn() || Enemy.ListenerActing() || Run.CanWalk()) return Fail(TEXT("walker turn order"));
 		if (!TacticsBlocked()) return Fail(TEXT("tactics on enemy turn"));
-		if (Enemy.TurnNumber() == 1 && !GuardAbsorbsFirstHit(16)) return Fail(TEXT("walker guard mitigation"));
 		Test.Next(EStep::Pursuit);
 		break;
 	case EStep::Pursuit:
@@ -903,9 +1162,10 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 			break;
 		}
 		if (!Test.bListenerActed || !Run.InFight() || Enemy.HiddenRounds() != 1 || !Enemy.LostContact()
-			|| Run.AP != 10 || Run.HP != Test.PreviousHP)
+			|| Run.AP != 6 || Run.BaseRemaining() != 400.f || Run.HP != Test.PreviousHP)
 			return Fail(TEXT("one hidden round per enemy team"));
 		if (Run.bGuarding) return Fail(TEXT("unused guard carried into player turn"));
+		if (Run.HeroFrame.Kind == HeroPose::Guard) return Fail(TEXT("stale guard pose"));
 		if (Enemy.TurnNumber() == 2)
 		{
 			Checkpoint(0, -700, EStep::Reacquire);
@@ -923,28 +1183,29 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 	case EStep::Reacquire:
 		if (!Run.InFight() || Enemy.LostContact() || Enemy.HiddenRounds() != 0 || !Enemy.FocusEnemy())
 			return Fail(TEXT("contact resets escape progress"));
-		// Both passes stay 2.75–2.85 m from the listener, outside contact range.
+		// Both passes stay outside listener contact; leave room for the 8cm path tolerance.
 		if (!Enemy.Listener() || !Enemy.Listener()->SetActorLocation(FVector(0, -1375, 0)))
 			return Fail(TEXT("footstep setup"));
 		Test.LastHeard = Enemy.LastHeard;
-		Checkpoint(-70, -1100, EStep::SneakOut);
+		Checkpoint(-75, -1100, EStep::SneakOut);
 		break;
 	case EStep::SneakOut:
 		Test.PreviousSanity = Run.Sanity;
-		if (Run.PathCost(125.f) != 2 || Run.PathCost(100.f) != 1) return Fail(TEXT("normal path rounding"));
+		if (Run.PathCost(125.f) != 0 || Run.BaseRemainingAfter(125.f) != 275.f) return Fail(TEXT("normal path rounding"));
 		Run.Act(Action::Sneak);
-		if (!Run.bSneaking || Run.PathCost(125.f) != 3 || Run.PathCost(100.f) != 2 ||
-			!PC.MoveToFloor(FVector(70, -1100, 0)) || Run.AP != 7)
+		if (!Run.bSneaking || Run.PathCost(125.f) != 0 || Run.BaseRemainingAfter(125.f) != 150.f ||
+			!PC.MoveToFloor(FVector(75, -1100, 0)) || Run.AP != 6)
 			return Fail(TEXT("sneak path cost"));
 		if (!TacticsBlocked() || !PC.IsMovingOnPath()) return Fail(TEXT("tactics during combat movement"));
 		Test.Next(EStep::WalkBack);
 		break;
 	case EStep::WalkBack:
 		if (PC.IsMovingOnPath()) break;
-		if (PC.GetNavAgentLocation().X < 50. || Run.AP != 7 || !Enemy.LastHeard.Equals(Test.LastHeard))
+		if (PC.GetNavAgentLocation().X < 50. || Run.AP != 6 || FMath::Abs(Run.BaseRemaining() - 100.f) > 22.f ||
+			!Enemy.LastHeard.Equals(Test.LastHeard))
 			return Fail(TEXT("quiet footsteps alerted listener"));
 		Run.Act(Action::Sneak);
-		if (Run.bSneaking || !PC.MoveToFloor(FVector(-70, -1100, 0)) || Run.AP != 5)
+		if (Run.bSneaking || !PC.MoveToFloor(FVector(-75, -1100, 0)) || Run.AP != 5)
 			return Fail(TEXT("normal walk cost"));
 		Test.Next(EStep::Footsteps);
 		break;
@@ -955,7 +1216,7 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 			FVector::Dist2D(Enemy.LastHeard, PC.GetNavAgentLocation()) > 100.)
 			return Fail(TEXT("normal footsteps did not reach listener"));
 		Run.Act(Action::Guard);
-		if (!Run.bGuarding || Run.AP != 2) return Fail(TEXT("unused guard setup"));
+		if (!Run.bGuarding || Run.AP != 3) return Fail(TEXT("unused guard setup"));
 		Checkpoint(-690, 0, EStep::Hide);
 		break;
 	case EStep::Escape:
@@ -976,7 +1237,13 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 			|| Enemy.EnemyTurn() || Enemy.TurnNumber() != 1) return Fail(TEXT("preexisting lure join"));
 		Run.SkipTransition();
 		Run.Act(Action::Attack);
-		if (Enemy.WalkerJoined() || Enemy.Walker() || !Run.InFight() || Run.AP != 6 || !Enemy.LostContact())
+		if (!Run.Busy() || !Enemy.Walker() || Enemy.WalkerHP() != 20 || Run.AP != 6)
+			return Fail(TEXT("killing blow skipped anticipation"));
+		Test.Next(EStep::AlarmKill);
+		break;
+	case EStep::AlarmKill:
+		if (Run.Busy()) break;
+		if (Enemy.WalkerJoined() || Enemy.Walker() || !Run.InFight() || Run.AP != 2 || !Enemy.LostContact())
 			return Fail(TEXT("killing blow with remaining participant"));
 		Run.Act(Action::Guard);
 		Run.Act(Action::EndTurn);
@@ -996,15 +1263,219 @@ void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds)
 		if (Enemy.EnemyTurn() || Run.InTransition()) break;
 		if (Run.InFight() || !Enemy.WasEscape() || !Run.CanWalk() || Run.HP != Test.PreviousHP)
 			return Fail(TEXT("escape from listener"));
+		Test.Next(EStep::DashSetup);
+		break;
+	case EStep::DashSetup:
+	{
+		// Reset only the actors between independent outcomes. The actual turn
+		// order, motion clock, doors and player inputs run through gameplay.
+		Enemy.Start(&PC, PC.Pieces, Run.Seed);
+		if (!Enemy.Walker()) return Fail(TEXT("dash walker"));
+		const bool Door = Test.DashCase == EDashCase::Door;
+		const bool Last = Test.DashCase == EDashCase::LastHit;
+		if (Door) PC.Sight->OpenRoom(TEXT("101"));
+		Enemy.EnterCombat(UTowerEncounter::EOpening::Spotted);
+		if (Test.DashCase == EDashCase::Wall)
+		{
+			Enemy.Walker()->SetActorLocation(FVector(60,-700,0));
+			Checkpoint(-80., -700., EStep::WallPush);
+			break;
+		}
+		Enemy.Walker()->SetActorLocationAndRotation(Door ? FVector(90,-1040,0) :
+			FVector(0,Last ? -850 : -1100,0), FRotator(0,Door ? 180 : 90,0));
+		Test.PreviousHP = Run.HP;
+		Checkpoint(Door ? -310. : 0., Door ? -1040. : -700., Last ? EStep::FinalNoise : EStep::DashPrepare);
+		break;
+	}
+	case EStep::DashPrepare:
+		if (Run.InTransition()) { Run.SkipTransition(); break; }
+		if (Test.Age < .75f || UNavigationSystemV1::IsNavigationBeingBuiltOrLocked(&PC)) break;
+		if (!Run.CanWalk() || !Enemy.Walker() || Enemy.Walker()->IsHidden() || Run.AP != 6)
+			return Fail(TEXT("dash starting position"));
+		Run.Act(Action::EndTurn);
+		if (!Enemy.ChargeReady() || !Enemy.EnemyTurn() || Enemy.EnemyAP() != 0)
+			return Fail(TEXT("preparation replaces pursuit"));
+		Test.Next(EStep::DashReply);
+		break;
+	case EStep::DashReply:
+	{
+		if (Enemy.EnemyTurn()) break;
+		FVector Origin, End;
+		if (!Enemy.ChargeLine(Origin, End) || !Run.CanWalk() || Run.AP != 6 || Run.BaseRemaining() != 400.f ||
+			Enemy.TurnNumber() != 2 || Run.HP != Test.PreviousHP || !FMath::IsNearlyEqual(FVector::Dist2D(Origin, End), 600., .01))
+			return Fail(TEXT("missing full turn between warning and charge"));
+		Test.PushEnd = End;
+		if (Test.DashCase == EDashCase::Direct) Test.Capture(TEXT("Charge.png"));
+		else if (Test.DashCase == EDashCase::Guard) Run.Act(Action::Guard);
+		else if (Test.DashCase == EDashCase::Dodge)
+		{
+			if (!PC.MoveToFloor(FVector(114,-700,0))) return Fail(TEXT("sidestep"));
+		}
+		else if (Test.DashCase == EDashCase::Door)
+		{
+			if (!PC.ToggleNearestDoor() || PC.ToggleNearestDoor() || Run.AP != 5)
+				return Fail(TEXT("door cost or duplicate during slide"));
+		}
+		else if (Test.DashCase == EDashCase::Flash)
+		{
+			Run.Act(Action::Flash);
+			if (Enemy.ChargeReady() || Enemy.StunTurns() != 1 || Run.AP != 3) return Fail(TEXT("flash interruption"));
+		}
+		else if (Test.DashCase == EDashCase::Push)
+		{
+			if (!PC.MoveToFloor(FVector(0,-950,0))) return Fail(TEXT("approach to interrupt"));
+		}
+		Test.Next(EStep::DashRelease);
+		break;
+	}
+	case EStep::DashRelease:
+		if (PC.IsMovingOnPath() || Test.Age < .75f || UNavigationSystemV1::IsNavigationBeingBuiltOrLocked(&PC)) break;
+		if (Test.DashCase == EDashCase::Push)
+		{
+			Run.Act(Action::Shove);
+			if (Enemy.ChargeReady() || !Run.Busy() || Run.AP != 4) return Fail(TEXT("push interruption"));
+		}
+		else
+		{
+			if (Test.DashCase != EDashCase::Flash && !Enemy.ChargeReady()) return Fail(TEXT("warning lost before release"));
+			Run.Act(Action::EndTurn);
+			if (!Enemy.EnemyTurn() || Enemy.ChargeReady()) return Fail(TEXT("charge release"));
+		}
+		Test.Next(EStep::DashCheck);
+		break;
+	case EStep::DashCheck:
+	{
+		if (Run.Busy() || Enemy.EnemyTurn()) break;
+		const EDashCase Case = Test.DashCase;
+		const int32 Taken = Case == EDashCase::Direct ? 24 : Case == EDashCase::Guard ? 12 : 0;
+		if (Run.HP != Test.PreviousHP - Taken || !Enemy.Walker() || Enemy.ChargeReady() ||
+			Enemy.WalkerHP() != (Case == EDashCase::Door ? 50 : 60) || Enemy.IsDown() != (Case == EDashCase::Door))
+			return Fail(TEXT("one charge outcome, no follow-up attack"));
+		if (Case == EDashCase::Dodge && FVector::Dist2D(Enemy.Walker()->GetActorLocation(), Test.PushEnd) > 2.)
+			return Fail(TEXT("charge steered after dodge"));
+		Test.DashCase = EDashCase(int32(Case) + 1);
+		Test.Next(EStep::DashSetup);
+		break;
+	}
+	case EStep::WallPush:
+	{
+		if (Run.InTransition() || Test.Age < .5f) break;
+		const FTowerPushPreview Push = Enemy.PreviewShove();
+		if (!Push.bValid || !Push.bKnockdown || !Push.bCollisionNoise || Push.Damage != 10 || Run.AP != 6)
+			return Fail(TEXT("wall impact prediction"));
+		Enemy.RememberShovePreview(Push);
+		Test.PushEnd = Push.End;
+		Run.Act(Action::Shove);
+		if (!Run.Busy() || Run.AP != 4 || Enemy.WalkerHP() != 60) return Fail(TEXT("wall shove windup"));
+		Test.Next(EStep::WallImpact);
+		break;
+	}
+	case EStep::WallImpact:
+		if (Run.Busy()) break;
+		if (!Enemy.IsDown() || Enemy.WalkerHP() != 50 || FVector::Dist2D(Test.PushEnd, Enemy.Walker()->GetActorLocation()) > 2.)
+			return Fail(TEXT("wall impact or endpoint"));
+		if (!Count(Item::Cell) && !Run.Bag.Add(Item::Cell)) return Fail(TEXT("flash cell"));
+		Run.Act(Action::Flash);
+		if (Enemy.StunTurns() != 1 || Run.AP != 1) return Fail(TEXT("stun on floor"));
+		Run.Act(Action::EndTurn);
+		if (!Enemy.EnemyTurn() || Enemy.EnemyAP() != 0 || !Enemy.IsDown()) return Fail(TEXT("stun must prevent rising"));
+		Test.Next(EStep::DazedThrow);
+		break;
+	case EStep::DazedThrow:
+	{
+		if (Enemy.EnemyTurn()) break;
+		if (!Enemy.IsDazed() || !Enemy.IsDown() || Run.AP != 6) return Fail(TEXT("stunned walker rose early"));
+		if (!Count(Item::Cell) && !Run.Bag.Add(Item::Cell)) return Fail(TEXT("throw cell"));
+		Test.Cells = Count(Item::Cell);
+		Select(Item::Cell);
+		Run.Act(Action::Throw);
+		const FVector Goal(-80,-825,1);
+		Run.QuoteThrow(Goal, Run.PreviewThrow(Goal));
+		if (FParse::Param(FCommandLine::Get(), TEXT("TowerCapture")))
+		{
+			FVector2D Mouse;
+			if (!PC.ProjectWorldLocationToScreen(Goal, Mouse)) return Fail(TEXT("project throw target"));
+			PC.SimulatedPointer = Mouse;
+			PC.ClickMove();
+			PC.SimulatedPointer = FVector2D(-10000,-10000);
+		}
+		// NullRHI has no viewport. Use the very same action and landing checks
+		// as the click handler with the already quoted world-space target.
+		else if (!Run.ThrowAt(Goal)) return Fail(TEXT("headless throw"));
+		if (!Run.Busy() || Run.AP != 4 || Count(Item::Cell) != Test.Cells - 1)
+			return Fail(TEXT("corridor throw"));
+		Test.Next(EStep::Retrieve);
+		break;
+	}
+	case EStep::Retrieve:
+	{
+		if (Run.Busy()) break;
+		const int32 Pickup = Run.Spots.IndexOfByPredicate([](const FTowerSpot& Spot)
+			{ return Spot.bRecovered && !Spot.bDone && Spot.Loot.Contains(ETowerItem::Cell); });
+		if (Pickup == INDEX_NONE) return Fail(TEXT("missing thrown item"));
+		Run.Interact(Pickup);
+		Run.Interact(Pickup);
+		if (Run.AP != 3 || Count(Item::Cell) != Test.Cells) return Fail(TEXT("recover exactly once"));
+		Run.Act(Action::EndTurn);
+		if (!Enemy.EnemyTurn() || Enemy.IsDown() || Enemy.EnemyAP() != 2) return Fail(TEXT("dazed stand-up cost"));
+		Test.DashCase = EDashCase::LastHit;
+		Test.Next(EStep::DashSetup);
+		break;
+	}
+	case EStep::FinalNoise:
+		if (Run.InTransition()) { Run.SkipTransition(); break; }
+		Enemy.Health = 20;
+		Enemy.WakeListener();
+		if (!Enemy.Listener() || !Enemy.Listener()->SetActorLocation({0,200,0}) || Enemy.ListenerJoined())
+			return Fail(TEXT("final noise setup"));
+		Run.Act(Action::Attack);
+		if (!Run.Busy() || Enemy.WalkerHP() != 20 || Enemy.ListenerJoined()) return Fail(TEXT("early killing blow"));
+		Test.Next(EStep::FinalFall);
+		break;
+	case EStep::FinalFall:
+		if (Enemy.WalkerHP() == 0 && (!Enemy.ListenerJoined() || Enemy.Walker() || !Run.InFight()))
+			return Fail(TEXT("killing blow must recruit the listener before cleanup"));
+		if (!Test.bCapturedFall && Enemy.WalkerHP() == 0 && Test.Age >= .90f)
+		{
+			Test.Capture(TEXT("DeathFall.png"));
+			Test.bCapturedFall = true;
+		}
+		if (Run.Busy()) break;
+		if (Enemy.WalkerHP() != 0 || Run.AP != 2 || Test.Age < 1.19f) return Fail(TEXT("death animation interrupted"));
+		// The corpse still has the enemy tag. Put it behind a nearby wall
+		// and the live listener beyond scan range without spending the last AP.
+		{
+			UWorldScanComponent& Scanner = *PC.GetWorldScan();
+			const FVector Origin = PC.GetNavAgentLocation();
+			const FVector NearBody(-565, 73, 0), FarListener(-690, 1040, 0);
+			if (!Enemy.Fallen.IsValid() || !Enemy.Listener() || PC.IsPointVisible(NearBody) ||
+				PC.IsPointVisible(FarListener) || FVector::Dist2D(Origin, NearBody) > Scanner.RadiusCm ||
+				FVector::Dist2D(Origin, FarListener) <= Scanner.RadiusCm)
+				return Fail(TEXT("corpse and range scan setup"));
+			FScopedScanPlacement Body{*Enemy.Fallen.Get()}, Guard{*Enemy.Listener()};
+			if (!Body.HideAt(NearBody) || !Guard.HideAt(FarListener) ||
+				!PC.Sight->StartWorldScan(Scanner, Origin, Enemy) || Scanner.MonsterCount() != 0)
+				return Fail(TEXT("scan revealed a corpse or out-of-range listener"));
+			Scanner.CancelScan();
+		}
+		Run.Act(Action::Guard);
+		if (Run.AP != 0 || !PC.MoveToFloor(FVector(0,-825,0))) return Fail(TEXT("zero AP free movement"));
+		Test.Next(EStep::FreeWalk);
+		break;
+	case EStep::FreeWalk:
+		if (PC.IsMovingOnPath()) break;
+		if (Run.AP != 0 || FMath::Abs(Run.BaseRemaining() - 275.f) > 12.f) return Fail(TEXT("free movement budget"));
+		Run.Act(Action::EndTurn);
+		if (!Enemy.ListenerActing()) return Fail(TEXT("last strike listener turn"));
 		UE_LOG(LogProjectSande, Display, TEXT("TOWER_COMBAT_TEST PASS"));
 		Test.Next(EStep::Finish);
 		break;
 	case EStep::Finish:
 		if (Test.Age < .35f) break;
 		Test.Next(EStep::Done);
-		UE_LOG(LogProjectSande, Display, TEXT("TOWER_RUN_TEST PASS ending=%s model=%d seed=%d elapsed=%.2fs retry_mock=%d"),
+		UE_LOG(LogProjectSande, Display, TEXT("TOWER_RUN_TEST PASS ending=%s model=%d seed=%d elapsed=%.2fs retry_mock=%d map=%s"),
 			bCombatTest ? TEXT("combat") : bDeath ? TEXT("death") : TEXT("clear"),
-			int32(Test.bModel && !bRetryTest), Run.Seed, Test.Elapsed, int32(bRetryTest));
+			int32(Test.bModel && !bRetryTest), Run.Seed, Test.Elapsed, int32(bRetryTest), *Test.Map);
 		FPlatformMisc::RequestExitWithStatus(false, 0);
 		break;
 	case EStep::Done:

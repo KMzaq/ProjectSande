@@ -8,7 +8,19 @@
 
 class UWorld;
 
-enum class ETowerSpot { Loose, Crate, Drawer, Locked, Phone, Switch, Rift, Exit, Lift };
+enum class ETowerSpot { Loose, Crate, Drawer, Locked, Phone, Switch, Rift, Exit, Lift, Fixture };
+
+enum class ETowerFixture { Cabinet, Cooler, Copier };
+
+struct FTowerFixture
+{
+	FName Id;
+	ETowerFixture Kind;
+	FVector Origin;
+	FVector Direction; // Unit vector along the floor. Facing and fall direction.
+	FVector Approach; // Clear operating position, also the copier's audible source.
+	FName Mesh = NAME_None; // None for the assembled copier.
+};
 
 // Immutable content. Runtime objects, opened containers, AI and rolls belong to a run.
 struct FTowerPlacement
@@ -95,6 +107,7 @@ struct FTowerFloor
 	FTowerFloorPhone Phone;
 	FTowerFloorText Text;
 	TArray<FTowerPlacement> Placements;
+	TArray<FTowerFixture> Fixtures;
 	TArray<FTowerDropZone> DropZones;
 	TArray<ETowerItem> ExtraLoot;
 	TArray<FTowerIncident> Incidents; // First eligible announcement wins this frame.

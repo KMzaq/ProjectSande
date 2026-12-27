@@ -4,7 +4,7 @@
 
 enum class ETowerItem : uint8
 {
-	Lamp, Cell, Alarm, Recorder, Memo, Mirror, Aid, Calm, Key, Chalk, None
+	Lamp, Cell, Alarm, Recorder, Memo, Mirror, Aid, Calm, Key, Chalk, Scanner, None
 };
 
 struct FTowerItem
@@ -30,11 +30,30 @@ namespace TowerItems
 		{TEXT("Calm"), TEXT("진정제"), TEXT("정신력을 35 회복한다. 정신력이 가득 차면 소모되지 않는다."), 2, true},
 		{TEXT("Key"), TEXT("황동 열쇠"), TEXT("잠긴 서랍 근처에서 사용한다. 서랍을 직접 조사해도 된다."), 2, true},
 		{TEXT("Chalk"), TEXT("분필"), TEXT("시야 안의 바닥에 하얀 표식을 남긴다. 돌아오는 길을 표시할 수 있다."), 2, true},
+		{TEXT("Scanner"), TEXT("월드스캔"), TEXT("반경 12m를 1초간 훑는다. 가려진 구조물과 사용 당시 적의 실루엣이 3초간 남는다. 일회용이다."), 2, true},
 		{TEXT("None"), TEXT("빈칸"), TEXT(""), 0, false}
 	};
 	static_assert(UE_ARRAY_COUNT(Items) == int32(E::None) + 1);
 	inline const FTowerItem& Info(E Id) { return Items[int32(Id)]; }
 	inline bool Targeted(E Id) { return Id == E::Alarm || Id == E::Recorder || Id == E::Chalk; }
+	inline constexpr int32 ThrowCost = 2;
+	inline constexpr bool Recoverable(E Id)
+	{
+		return Id != E::None && Id != E::Chalk && Id != E::Alarm && Id != E::Recorder;
+	}
+	inline constexpr float LureSeconds(E Id) { return Id == E::Alarm ? 18.f : Id == E::Recorder ? 15.f : 0.f; }
+	inline constexpr float ThrowNoise(E Id)
+	{
+		switch (Id)
+		{
+		case E::Alarm: case E::Recorder: return 3000.f;
+		case E::Chalk: return 200.f;
+		case E::Cell: case E::Key: return 600.f;
+		case E::Lamp: case E::Mirror: case E::Scanner: return 500.f;
+		case E::None: return 0.f;
+		default: return 300.f;
+		}
+	}
 }
 
 struct FTowerStack

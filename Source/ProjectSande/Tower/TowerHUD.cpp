@@ -1,7 +1,9 @@
 #include "TowerHUD.h"
 #include "TowerPlayerController.h"
 #include "TowerSightComponent.h"
+#include "TowerTactics.h"
 #include "TowerRun.h"
+#include "WorldScanComponent.h"
 #include "CanvasItem.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
@@ -9,7 +11,8 @@
 #include "Fonts/SlateFontInfo.h"
 
 void DrawTowerPanels(AHUD& Hud, UCanvas* Surface, UTowerRun& Run, float S, FVector2D Mouse);
-void DrawTowerField(AHUD& Hud, UCanvas* Surface, ATowerPlayerController& PC, UTowerRun& Run, float S, FVector2D Mouse);
+void DrawTowerField(AHUD& Hud, UCanvas* Surface, ATowerPlayerController& PC, UTowerRun& Run, float S,
+	FVector2D Mouse, const FTowerHUDPreview& Quote);
 
 namespace
 {
@@ -35,26 +38,34 @@ void ATowerHUD::DrawHUD()
 	ATowerPlayerController* PC = Cast<ATowerPlayerController>(PlayerOwner);
 	if (!PC || !PC->GetPawn() || !Canvas) return;
 	const float Scale = FMath::Min(Canvas->SizeX / 1440.f, Canvas->SizeY / 810.f);
+	if (Scale <= 0.f) return;
 	UTowerRun& Run = *PC->GetRun();
+	if (!Run.bThrowing) ThrowView.Item = ETowerItem::None;
+	FTowerHUDPreview Quote;
 	if (Run.Enabled)
 	{
+		if (UWorldScanComponent* Scanner = PC->GetWorldScan(); Run.Page == ETowerPage::Explore && Scanner && Scanner->IsScanning())
+		{
+			Scanner->bReducedEffects = Run.bReduced;
+			Scanner->DrawScanOnCanvas(Canvas);
+		}
 		// The action under the pointer belongs to the controls seen last frame.
-		if (Run.Page == ETowerPage::Explore && !Run.InTransition()) DrawNavigation(*PC, Scale);
+		if (Run.Page == ETowerPage::Explore && !Run.InTransition()) DrawNavigation(*PC, Scale, Quote);
 		Run.Buttons.Reset();
 		FVector2D Mouse(-1,-1);
 		PC->GetMousePosition(Mouse.X, Mouse.Y);
 		if (Run.Page == ETowerPage::Explore)
 		{
-			DrawTowerField(*this, Canvas, *PC, Run, Scale, Mouse);
+			DrawTowerField(*this, Canvas, *PC, Run, Scale, Mouse, Quote);
 		}
 		else DrawTowerPanels(*this, Canvas, Run, Scale, Mouse);
 		return;
 	}
-	DrawNavigation(*PC, Scale);
+	DrawNavigation(*PC, Scale, Quote);
 	if (PC->ShowHints()) DrawControls(*PC, Scale);
 }
 
-void ATowerHUD::DrawNavigation(const ATowerPlayerController& Controller, float Scale)
+void ATowerHUD::DrawNavigation(const ATowerPlayerController& Controller, float Scale, FTowerHUDPreview& Quote)
 {
 	const FVector Feet = Controller.GetNavAgentLocation();
 	const auto Screen = [this, Feet](FVector Point)
@@ -87,49 +98,58 @@ void ATowerHUD::DrawNavigation(const ATowerPlayerController& Controller, float S
 
 	TArray<FVector> Points;
 	Controller.GetDisplayPath(Points);
-	if (Controller.GetRun()->Enabled && Scale > 0.f && Controller.TacticalView())
-		DrawTactics(Controller, Scale, Points);
+	const UTowerRun& Run = *Controller.GetRun();
+	if (Run.Enabled) DrawTactics(Controller, Scale, Points, Quote);
 	Ring(Feet, 43.f, Mint, true);
 	if (Points.Num() > 1)
 	{
-		const UTowerRun& Run = *Controller.GetRun();
 		const bool bActive = Controller.IsMovingOnPath();
-		const bool bPricing = !bActive && Run.InFight();
+		const bool bPricing = Run.InFight();
 		const FLinearColor Color = bActive ? Mint : Ice;
+		const double Base = bPricing ? Run.BaseRemaining() / TowerTactics::Rate(Run.bSneaking) : BIG_NUMBER;
 		double Length = 0;
-		double NextDash = 51;
 		for (int32 Index = 1; Index < Points.Num(); ++Index)
 		{
 			const FVector Start = Points[Index - 1];
 			const FVector End = Points[Index];
 			const double Segment = FVector::Dist2D(Start, End);
 			const FVector Direction = (End - Start).GetSafeNormal2D();
-			while (NextDash < Length + Segment)
+			// Clip each leg independently, retaining the exact resource boundary at turns.
+			const double Begin = FMath::Max(Length, 43.);
+			const double Finish = Length + Segment;
+			const double Solid = FMath::Min(Base, Finish);
+			if (Solid > Begin)
 			{
-				const double Offset = NextDash - Length;
-				const double Tail = FMath::Min(Offset + (bActive ? 21.0 : 10.0), Segment);
-				const bool bBeyondBudget = bPricing && Run.PathCost(float(NextDash)) > Run.AP;
-				Stroke(Screen(Start + Direction * Offset), Screen(Start + Direction * Tail),
-					bBeyondBudget ? Amber : Color, bActive ? 3.f : 2.f);
-				NextDash += 30.0;
+				Stroke(Screen(Start + Direction * (Begin-Length)), Screen(Start + Direction * (Solid-Length)),
+					Mint, bActive ? 3.f : 2.25f);
+			}
+			for (double From = FMath::Max(Begin, Base); From < Finish; From += 29.)
+			{
+				const double Tail = FMath::Min(From + 16., Finish);
+				const bool bBeyond = !bActive && Run.PathCost(float(Tail)) + Quote.ActionAP > Run.AP;
+				Stroke(Screen(Start + Direction * (From-Length)), Screen(Start + Direction * (Tail-Length)),
+					bBeyond ? Amber : Color, bActive ? 3.f : 2.25f);
 			}
 			Length += Segment;
 		}
 		// Moving already reserves its AP. Only price a proposed route.
-		const int32 Cost = bPricing ? Run.PathCost(float(Length)) : 0;
-		if (Length > 55.0 || Cost > 0)
+		if (Length > 55.0 || Quote.bHasRoute)
 		{
-			const FLinearColor Tone = Cost > Run.AP ? Amber : Color;
-			Ring(Points.Last(), 23.f, Tone, false);
+			const bool bFail = !Quote.Reason.IsEmpty();
+			const FLinearColor Tone = bFail ? Amber : Color;
 			const FVector2D End = Screen(Points.Last());
+			if (bFail)
+			{
+				for (float Side : {-1.f,1.f})
+				{
+					const FVector2D Delta = FVector2D(10, Side*10)*Scale;
+					Stroke(End-Delta, End+Delta, Tone, 3.f);
+				}
+			}
+			else Ring(Points.Last(), 23.f, Tone, false);
 			const FVector2D Approach = End - Screen(Points[Points.Num()-2]);
 			FString Caption = FString::Printf(TEXT("%.1f m"), Length * .01);
-			if (Cost > 0)
-			{
-				Caption += FString::Printf(TEXT("   /   %d AP    %d AP %s"),
-					Cost, FMath::Abs(Run.AP - Cost), Cost > Run.AP ? TEXT("부족") : TEXT("남음"));
-			}
-			const float HalfWidth = (Cost > 0 ? 126.f : 33.f) * Scale;
+			const float HalfWidth = 38.f * Scale;
 			const float X = FMath::Clamp(float(End.X), HalfWidth, Canvas->SizeX - HalfWidth);
 			const float Top = (Run.InFight() ? 150.f : 14.f) * Scale;
 			const float Bottom = Canvas->SizeY - (Run.InFight() ? 175.f : 14.f) * Scale;

@@ -4,6 +4,7 @@
 #include "TowerEncounter.h"
 #include "TowerPhone.h"
 #include "TowerPieces.h"
+#include "WorldScanComponent.h"
 #include "GameFramework/Pawn.h"
 
 namespace
@@ -56,6 +57,7 @@ void UTowerRun::Populate()
 		Put(SpotId::Loose, Drop, NAME_None, {Extras[Slot]});
 		Extras.RemoveAt(Slot);
 	}
+	SetupFixtures();
 }
 
 bool UTowerRun::SpotVisible(int32 Id) const
@@ -74,6 +76,7 @@ FString UTowerRun::SpotText(int32 Id) const
 	const FTowerSpot& Spot = Spots[Id];
 	switch (Spot.Type)
 	{
+	case SpotId::Fixture: return FixtureText(Id);
 	case SpotId::Loose:
 		if (!Spot.Loot.IsEmpty()) return FString(TowerItems::Info(Spot.Loot[0]).Title) + TEXT(" 줍기");
 		return {};
@@ -94,6 +97,8 @@ int32 UTowerRun::ActionCost(int32 Id) const
 	if (!InFight() || !Spots.IsValidIndex(Id)) return 0;
 	const SpotId Type = Spots[Id].Type;
 	if (Type == SpotId::Phone || Type == SpotId::Exit) return 0;
+	if (Type == SpotId::Loose) return 1;
+	if (Type == SpotId::Fixture) return FixtureCost(Id);
 	return 2;
 }
 
@@ -117,6 +122,7 @@ void UTowerRun::UpdateFocus()
 	bHoverEnemy = false;
 	bHighlight = PC->IsInputKeyDown(EKeys::LeftAlt) || PC->IsInputKeyDown(EKeys::RightAlt);
 	FVector2D Cursor;
+	if (FixtureAim != INDEX_NONE) { Hover = FixtureAim; return; }
 	if (Target != Item::None || !PC->ReadPointer(Cursor)) return;
 	int32 Width, Height;
 	PC->GetViewportSize(Width, Height);
@@ -153,6 +159,8 @@ bool UTowerRun::Click(FVector2D Mouse)
 		return true;
 	}
 	if (!CanWalk()) return true;
+	if (StrikeLeg > 0) return true;
+	if (ClickPropAim()) return true;
 	if (Target != Item::None)
 	{
 		FVector Point;
@@ -175,27 +183,23 @@ void UTowerRun::Interact(int32 Id)
 		Notice(TEXT("전투를 끝내거나 추적을 따돌려야 한다."));
 		return;
 	}
-	const int32 Cost = ActionCost(Id);
-	if (!PointsFor(Cost)) return;
-	if (FVector::Dist2D(LastFeet, Spot.Ground) > Spot.Range)
+	const FTowerSpotPlan Plan = PlanSpot(Id);
+	if (!Plan.bValid)
 	{
-		// Choose a short reachable approach, including around the dining table and sofa.
-		const FVector Toward = (LastFeet - Spot.Ground).GetSafeNormal2D();
-		float Best = BIG_NUMBER;
-		FVector Destination = Spot.Ground;
-		for (double Scale : {.82, .53, .18})
-		{
-			for (int32 I = 0; I < 16; ++I)
-			{
-				FVector Point = Spot.Ground + Toward.RotateAngleAxis(I*22.5, FVector::UpVector) * (Scale * Spot.Range);
-				Point.Z = 0;
-				if (!PC->Sight->CanTrace(Point, Spot.Ground)) continue;
-				const float Length = PC->RouteLength(Point);
-				if (Length >= 0 && Length < Best) { Best = Length; Destination = Point; }
-			}
-		}
-		if (Best == BIG_NUMBER) { Notice(TEXT("가까이 다가갈 수 없다. 다른 방향을 찾아보자.")); return; }
-		if (!PointsFor(Cost + PathCost(Best)) || !PC->MoveToFloor(Destination)) return;
+		Notice(Plan.Reason);
+		return;
+	}
+	if (SpotQuote.SpotId == Id && SpotQuote.bValid && (SpotQuote.MoveAP != Plan.MoveAP ||
+		SpotQuote.ActionAP != Plan.ActionAP || !SpotQuote.Destination.Equals(Plan.Destination, 10.)))
+	{
+		SpotQuote = Plan;
+		Notice(TEXT("접근 경로가 달라졌다. 다시 확인하자."));
+		return;
+	}
+	if (Spot.Type == SpotId::Fixture && BeginFixtureAim(Id)) return;
+	if (Plan.Distance > 0.f)
+	{
+		if (!PC->MoveToFloor(Plan.Destination, Plan.ActionAP)) return;
 		Pending = Id;
 		return;
 	}
@@ -216,6 +220,7 @@ void UTowerRun::Search(int32 Id)
 {
 	FTowerSpot& Spot = Spots[Id];
 	const int32 Cost = ActionCost(Id);
+	if (Spot.Type == SpotId::Fixture) { UseFixture(Id); return; }
 	if (Spot.Type == SpotId::Phone || Spot.Type == SpotId::Exit)
 	{
 		if (InFight()) { Notice(TEXT("전투를 끝내거나 시야에서 벗어나자.")); return; }
@@ -259,7 +264,7 @@ void UTowerRun::Search(int32 Id)
 			if (!Found.IsEmpty()) Found += TEXT(" · ");
 			Found += TowerItems::Info(IdFound).Title;
 			Spot.Loot.RemoveAt(I);
-			++Collected;
+			if (!Spot.bRecovered) ++Collected;
 		}
 		if (Found.IsEmpty()) { Notice(TEXT("가방에 빈칸이 없다. Tab 키로 가방을 정리하자.")); return; }
 		Spot.bOpened = true;
@@ -284,7 +289,8 @@ void UTowerRun::Drop()
 	const FVector Ahead = Point + PC->GetPawn()->GetActorForwardVector() * 65.;
 	if (PC->RouteLength(Ahead) >= 0) Point = Ahead;
 	Bag.Take(Id);
-	Put(SpotId::Loose, Point, FName(TowerItems::Info(Id).Kind), {Id});
+	const int32 Dropped = Put(SpotId::Loose, Point, FName(TowerItems::Info(Id).Kind), {Id});
+	Spots[Dropped].bRecovered = true;
 	Notice(FString(TowerItems::Info(Id).Title) + TEXT("  한 개를 내려놓았다."));
 }
 
@@ -302,6 +308,15 @@ void UTowerRun::Use()
 	}
 	switch (Id)
 	{
+	case Item::Scanner:
+		if (Bag.Slots[Selected].Count <= 0 || !PC->GetPawn()) return;
+		if (!PC->Sight->StartWorldScan(*PC->GetWorldScan(), PC->GetNavAgentLocation(), *Foes()))
+		{
+			Notice(PC->GetWorldScan()->IsScanning() ? TEXT("이미 주변을 스캔하고 있다.") : TEXT("범위 안에 스캔할 대상이 없다."));
+			return;
+		}
+		Notice(TEXT("월드스캔   /   가려진 구조물과 적을 감지한다."));
+		break;
 	case Item::Aid:
 		if (HP == 100) { Notice(TEXT("체력이 가득 차 있다.")); return; }
 		HP = FMath::Min(100, HP+40);
@@ -334,7 +349,7 @@ void UTowerRun::Use()
 			if (Spots[I].Type != (Id == Item::Key ? SpotId::Locked : SpotId::Rift) ||
 				!SpotVisible(I) || FVector::Dist2D(LastFeet, Spots[I].Ground) > Spots[I].Range) continue;
 			Change(PageType::Explore);
-			Search(I);
+			Interact(I);
 			return;
 		}
 		Notice(Id == Item::Key ? GetFloor().Text.KeyHint : FString(TEXT("가까이에 비춰 볼 만한 대상이 없다.")));

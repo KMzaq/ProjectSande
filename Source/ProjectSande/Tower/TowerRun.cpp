@@ -5,7 +5,11 @@
 #include "TowerPhone.h"
 #include "TowerSightComponent.h"
 #include "TowerTactics.h"
+#include "WorldScanComponent.h"
 #include "Camera/CameraComponent.h"
+#include "GameFramework/Pawn.h"
+#include "Misc/App.h"
+#include "Misc/ScopeExit.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Sound/SoundWave.h"
@@ -52,10 +56,16 @@ const FTowerFloor& UTowerRun::GetFloor() const { return PC->GetSight().GetFloor(
 UTowerEncounter* UTowerRun::Foes() const { return PC->Encounter.Get(); }
 UTowerPhone* UTowerRun::Call() const { return PC->Phone.Get(); }
 bool UTowerRun::InFight() const { return Enabled && Foes()->InCombat(); }
+bool UTowerRun::Busy() const { return Enabled && (Foes()->IsBusy() || PropsBusy()); }
+bool UTowerRun::CanAim() const
+{
+	return Enabled && (Page == PageId::Explore || Page == PageId::Pack) && !Busy() && !InTransition()
+		&& !bWalkCost && !PC->IsMovingOnPath() && (!InFight() || !Foes()->EnemyTurn());
+}
 bool UTowerRun::CanPlay() const { return !Enabled || Page == PageId::Explore; }
 bool UTowerRun::CanWalk() const
 {
-	return CanPlay() && !InTransition() && (!InFight() || (!Foes()->EnemyTurn() && !PC->IsMovingOnPath()));
+	return CanPlay() && !InTransition() && !Busy() && !bWalkCost && (!InFight() || (!Foes()->EnemyTurn() && !PC->IsMovingOnPath()));
 }
 
 float UTowerRun::TransitionAlpha() const
@@ -84,7 +94,10 @@ void UTowerRun::Notice(const FString& Text, bool bRecord)
 
 void UTowerRun::Change(ETowerPage Next)
 {
+	if (Next == PageId::Death || Next == PageId::Clear) PC->GetWorldScan()->CancelScan();
+	else PC->GetWorldScan()->SetScanPaused(Next != PageId::Explore);
 	PC->CancelMove();
+	CancelPropAim();
 	Target = ItemId::None;
 	Hover = INDEX_NONE;
 	bHoverEnemy = false;
@@ -98,7 +111,12 @@ void UTowerRun::TogglePause()
 	if (Page == PageId::Dialogue) HangUp();
 	else if (Page == PageId::Explore)
 	{
-		if (Target != ItemId::None) Target = ItemId::None;
+		if (StrikeLeg > 0) PC->CancelMove();
+		else if (Target != ItemId::None || FixtureAim != INDEX_NONE)
+		{
+			CancelPropAim();
+			Target = ItemId::None;
+		}
 		else Change(PageId::Pause);
 	}
 	else if (Page != PageId::Title && Page != PageId::Clear && Page != PageId::Death)
@@ -128,6 +146,9 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 	{
 		if (bInTransit) return;
 		bInTransit = true;
+		HeroFrame = {};
+		PC->Pieces->ResetHeroPose();
+		PC->GetWorldScan()->CancelScan();
 		const FString Level = UWorld::RemovePIEPrefix(GetWorld()->GetOutermost()->GetName());
 		UGameplayStatics::OpenLevel(this, FName(*Level), true,
 			bReduced ? TEXT("Again?Reduced") : TEXT("Again"));
@@ -142,9 +163,6 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 	{
 		if (Action != ActionId::Begin) return;
 		Change(PageId::Explore);
-		VisitedRooms.Reset();
-		const int32 StartingRoom = PC->GetSight().CurrentRoomIndex();
-		if (StartingRoom != INDEX_NONE) VisitedRooms.Add(StartingRoom);
 		Populate();
 		Foes()->OnDamage = [this](int32 Amount) { Damage(Amount); };
 		Foes()->OnNotice = [this](const FString& Status) { Notice(Status); };
@@ -171,7 +189,7 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 		Sound(Chime);
 		return;
 	}
-	if (Page == PageId::Pause || Page == PageId::Exit || InTransition()) return;
+	if (Page == PageId::Pause || Page == PageId::Exit || InTransition() || Busy()) return;
 	if (Action == ActionId::Journal)
 	{
 		Change(Page == PageId::Log ? PageId::Explore : PageId::Log);
@@ -189,9 +207,10 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 		if (Action == ActionId::Slot && Index >= 0 && Index < FTowerPack::Capacity) Selected = Index;
 		if (Action == ActionId::Use) Use();
 		if (Action == ActionId::Drop) Drop();
+		if (Action == ActionId::Throw) AimThrow();
 		return;
 	}
-	if (!CanWalk()) return;
+	if (!CanWalk() || StrikeLeg > 0 || FixtureAim != INDEX_NONE) return;
 	if (Action == ActionId::Sneak || Action == ActionId::Guard || Action == ActionId::Shove)
 	{
 		// Don't change a path's cost between reservation and arrival or refund.
@@ -200,6 +219,7 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 		{
 			bSneaking = !bSneaking;
 			PC->UpdateWalkSpeed();
+			QuoteAP = -1;
 			RangeAP = -1;
 			MoveBoundary.Reset();
 			Notice(bSneaking ? TEXT("조용히 걷기   /   발소리가 작아진다.") : TEXT("보통 걸음으로 돌아왔다."));
@@ -211,62 +231,38 @@ void UTowerRun::Act(ETowerAction Action, int32 Index)
 			if (bGuarding || !PointsFor(TowerTactics::GuardCost)) return;
 			bGuarding = true;
 			Pay(TowerTactics::GuardCost);
+			SyncHeroPose();
 			Notice(TEXT("방어   /   다음 내 차례까지 첫 공격의 피해가 절반으로 줄어든다."));
 		}
 		else if (PointsFor(TowerTactics::ShoveCost))
 		{
-			if (!Foes()->Shove()) { Notice(TEXT("가까이에 밀칠 대상이 없거나 뒤가 막혀 있다.")); return; }
+			if (!Foes()->Shove()) return;
 			Pay(TowerTactics::ShoveCost);
-			Sound(HitSound, .65f);
 		}
 		return;
 	}
 	if (Action == ActionId::EndTurn && InFight())
 	{
 		PC->CancelMove();
+		CancelPropAim();
 		Target = ItemId::None;
 		Foes()->EndTurn();
 	}
-	else if (Action == ActionId::Attack && PointsFor(4))
+	else if (Action == ActionId::Attack && Target == ItemId::None)
 	{
-		const bool bOpening = !InFight();
-		PC->CancelMove();
-		if (Foes()->CanApproachStrike())
-		{
-			if (!ApproachStrike(1)) Notice(TEXT("접근할 길이 없다. 다른 방향을 찾아보자."));
-			return;
-		}
-		if (!Foes()->Strike()) { Notice(TEXT("보이는 배회자에게 1.85 m 안에서 공격할 수 있다.")); return; }
-		TurnSync();
-		if (!bOpening) Pay(4);
-		Sound(HitSound);
+		AttackCommand();
 	}
-	else if (Action == ActionId::Flash)
+	else if (Action == ActionId::Flash && Target == ItemId::None)
 	{
 		const int32 Lamp = Bag.Find(ItemId::Lamp);
 		if (Lamp == INDEX_NONE) { Notice(TEXT("손전등이 필요하다.")); return; }
 		Selected = Lamp;
 		Use();
 	}
-	else if (Action == ActionId::Interact)
+	else if (Action == ActionId::Interact && Target == ItemId::None)
 	{
 		Interact(Index == INDEX_NONE ? Nearest() : Index);
 	}
-}
-
-bool UTowerRun::ApproachStrike(int32 Leg)
-{
-	// Only request a new route on arrival and only if the visible target
-	// moved. Cap the number of corrections so a click cannot start an endless chase.
-	if (Leg > 3 || !Foes()->CanApproachStrike()) return false;
-	const FVector Enemy = Foes()->Walker()->GetActorLocation();
-	if (Leg > 1 && FVector::Dist2D(Enemy, StrikeAim) < 20.) return false;
-	const FVector Side = (PC->GetNavAgentLocation() - Enemy).GetSafeNormal2D();
-	if (!PC->MoveToFloor(Enemy + Side * 125.)) return false;
-	StrikeAim = Enemy;
-	StrikeLeg = Leg;
-	PC->UpdateWalkSpeed();
-	return true;
 }
 
 void UTowerRun::TurnSync()
@@ -277,6 +273,7 @@ void UTowerRun::TurnSync()
 		bGuarding = false;
 		FootDistance = 0.f;
 		PC->CancelMove();
+		CancelPropAim();
 		Target = ItemId::None;
 		Buttons.Reset();
 		Hover = INDEX_NONE;
@@ -284,8 +281,10 @@ void UTowerRun::TurnSync()
 		MoveBoundary.Reset();
 		TransitionDuration = bReduced ? .25f : (bFight ? 1.6f : .55f);
 		TransitionLeft = TransitionDuration;
-		AP = 10;
-		LastTurn = 0;
+		LastTurn = INDEX_NONE;
+		WeightedDistance = 0.;
+		AP = bFight ? 0 : TowerTactics::PlayerAP;
+		QuoteAP = -1;
 		RangeAP = -1;
 		if (bFight)
 		{
@@ -303,7 +302,9 @@ void UTowerRun::TurnSync()
 	{
 		LastTurn = Foes()->TurnNumber();
 		bGuarding = false;
-		AP = 10;
+		WeightedDistance = 0.;
+		AP = TowerTactics::PlayerAP;
+		RangeAP = QuoteAP = -1;
 	}
 }
 
@@ -317,9 +318,8 @@ void UTowerRun::Damage(int32 Amount)
 	HurtTime = .6f;
 	Sound(HitSound);
 	AdjustSanity(-5);
-	if (HP == 0) Change(PageId::Death);
-	else Notice(FString::Printf(TEXT("%s    체력 -%d"), bBlocked ? TEXT("방어 성공") :
-		(Amount >= 24 ? TEXT("청취자가 덮쳤다.") : TEXT("배회자에게 공격받았다.")), Taken));
+	if (HP > 0) Notice(FString::Printf(TEXT("%s    체력 -%d"), bBlocked ? TEXT("방어 성공") :
+		(Amount == 26 ? TEXT("청취자가 덮쳤다.") : Amount == 24 ? TEXT("배회자의 돌진") : TEXT("배회자에게 공격받았다.")), Taken));
 }
 
 void UTowerRun::AdjustSanity(float ChangeBy)
@@ -380,6 +380,48 @@ void UTowerRun::Effects(float Delta)
 	PP.AutoExposureBias = -.43f * Distress + FlashTime * 2.4f;
 }
 
+TowerMotion::FHeroSample UTowerRun::SampleHeroPose() const
+{
+	using namespace TowerMotion;
+	// Reactions take precedence, even on the frame guard absorbs a hit.
+	const FHeroSample Action = Foes()->HeroMotion(bReduced);
+	if (Action.Kind != EHeroPose::None) return Action;
+	if (HP <= 0) return {};
+
+	if (Flight.Item != ItemId::None)
+	{
+		const FVector Direction = (Flight.Arc.Last() - Flight.Arc[0]).GetSafeNormal2D();
+		const float Progress = FMath::Clamp(Flight.Time / Flight.Duration, 0.f, 1.f);
+		return {EHeroPose::Throw, .5f + .5f * Progress, Direction};
+	}
+	if (bThrowing)
+	{
+		FVector Aim;
+		const FVector Direction = FApp::CanEverRender() && PC->CursorFloor(Aim)
+			? (Aim - PC->GetNavAgentLocation()).GetSafeNormal2D() : PC->GetPawn()->GetActorForwardVector();
+		return {EHeroPose::Throw, 0.f, Direction};
+	}
+	if (bGuarding && InFight())
+	{
+		const AActor* Visible = Foes()->FocusEnemy();
+		const FVector Direction = Visible ? (Visible->GetActorLocation() - PC->GetNavAgentLocation()).GetSafeNormal2D()
+			: PC->GetPawn()->GetActorForwardVector();
+		return {EHeroPose::Guard, 1.f, Direction};
+	}
+	return {};
+}
+
+void UTowerRun::SyncHeroPose()
+{
+	if (!Enabled || bInTransit || !PC || !PC->GetPawn()) return;
+	const TowerMotion::EHeroPose Previous = HeroFrame.Kind;
+	HeroFrame = SampleHeroPose();
+	if (HeroFrame.Kind != TowerMotion::EHeroPose::None)
+		PC->Pieces->PoseHero(PC->GetPawn(), HeroFrame.Kind, HeroFrame.Alpha, HeroFrame.Direction);
+	else if (Previous != TowerMotion::EHeroPose::None)
+		PC->Pieces->ResetHeroPose();
+}
+
 void UTowerRun::Step(float Delta)
 {
 	if (!Enabled || !PC->GetPawn()) return;
@@ -391,6 +433,9 @@ void UTowerRun::Step(float Delta)
 		return;
 	}
 	if (!CanPlay()) return;
+	// Sample after the simulation, including early returns on impact, landing
+	// and turn changes. Paused pages never advance or resample a pose.
+	ON_SCOPE_EXIT { SyncHeroPose(); };
 	if (InTransition())
 	{
 		const float Before = TransitionAlpha();
@@ -403,31 +448,43 @@ void UTowerRun::Step(float Delta)
 		UpdateModels();
 		return;
 	}
+	const bool bPropAction = PropsBusy();
+	if (bPropAction || Foes()->IsBusy())
+	{
+		Time += Delta;
+		// Age the old sound before a landing can start a fresh one.
+		StepSignals(Delta);
+		if (bPropAction) StepProps(Delta);
+		else Foes()->Step(Delta);
+		Effects(Delta);
+		UpdateModels();
+		Hover = INDEX_NONE;
+		bHoverEnemy = false;
+		RangeAP = QuoteAP = -1;
+		MoveBoundary.Reset();
+		if (!Busy())
+		{
+			if (HP <= 0) Change(PageId::Death);
+			else TurnSync();
+		}
+		return;
+	}
+	if (HP <= 0) { Change(PageId::Death); return; }
 	const FVector Feet = PC->GetNavAgentLocation();
 	// Ignore teleports and initial spawn settling.
 	const double Travel = FVector::Dist2D(Feet, LastFeet);
-	const float Walked = Travel < FMath::Max(55.f, Delta * 600.f) ? float(Travel) : 0.f;
+	const float Walked = Travel <= FMath::Max(55.f, FMath::Max(PreviousWalkTick, Delta) * 600.f) ? float(Travel) : 0.f;
 	LastFeet = Feet;
 	Time += Delta;
 	Distance += Walked;
-	if (bWalkCost)
-	{
-		SpentDistance += float(FVector::Dist2D(Feet, MoveFeet));
-		MoveFeet = Feet;
-	}
 	// Exploration costs sanity once per room, independent of path length or pace.
-	if (Travel > 0.)
+	if (PC->Sight->ConsumeFirstVisit())
 	{
-		const int32 Room = PC->GetSight().CurrentRoomIndex();
-		if (Room != INDEX_NONE && !VisitedRooms.Contains(Room))
-		{
-			VisitedRooms.Add(Room);
-			FString Entry = PC->GetSight().AreaName() + TEXT(" 첫 방문");
-			const int32 Loss = FMath::Min(FirstVisitCost, FMath::RoundToInt(Sanity));
-			if (Loss > 0) Entry += FString::Printf(TEXT("   /   정신력 -%d"), Loss);
-			Notice(Entry, true);
-			AdjustSanity(-FirstVisitCost);
-		}
+		FString Entry = PC->GetSight().AreaName() + TEXT(" 첫 방문");
+		const int32 Loss = FMath::Min(FirstVisitCost, FMath::RoundToInt(Sanity));
+		if (Loss > 0) Entry += FString::Printf(TEXT("   /   정신력 -%d"), Loss);
+		Notice(Entry, true);
+		AdjustSanity(-FirstVisitCost);
 	}
 	// A path may finish a frame after the last displacement. Short moves
 	// still make a final footfall, but menus and cinematics never do.
@@ -436,45 +493,55 @@ void UTowerRun::Step(float Delta)
 	{
 		FootDistance = 0.f;
 		const bool bSoft = QuietSteps();
-		Foes()->Footstep(LastFeet, TowerTactics::StepReach(bSoft));
+		Foes()->Footstep(LastFeet, FootstepReach(LastFeet, bSoft));
 		Sound(Foot, (GetFloor().IsHall(LastFeet) ? 1.05f : .6f) * (bSoft ? .22f : 1.f));
 	}
 	Effects(Delta);
 	StepEvents(Delta, Walked);
 	Foes()->Step(Delta);
-	if (!CanPlay()) return;
+	if (!CanPlay() || Busy()) return;
+	if (HP <= 0) { Change(PageId::Death); return; }
 	TurnSync();
 	if (InTransition()) return;
-	if (StrikeLeg > 0)
-	{
-		if (Foes()->CanOpenStrike())
-		{
-			Act(ActionId::Attack);
-			return;
-		}
-		if (!Foes()->CanApproachStrike() || (!PC->IsMovingOnPath() && !ApproachStrike(StrikeLeg + 1)))
-		{
-			PC->CancelMove();
-			Notice(TEXT("선제공격할 기회를 놓쳤다."));
-		}
-	}
+	if (StrikeLeg > 0) CheckAttackArrival();
+	if (Busy()) return;
 	if (!PC->IsMovingOnPath())
 	{
+		if (bWalkCost || Pending != INDEX_NONE) PC->StopWalkMomentum();
 		FinishMove();
 		Arrived();
 	}
 	UpdateFocus();
+	RefreshPlans(Delta);
 	UpdateRange();
+}
+
+float UTowerRun::FootstepReach(FVector At, bool bQuietStep) const
+{
+	float Entry = 0.f;
+	return TowerTactics::StepReach(bQuietStep) * (WaterEntry(At, At, Entry) ? 2.f : 1.f);
 }
 
 int32 UTowerRun::PathCost(float Cm) const
 {
-	return InFight() ? FMath::CeilToInt(FMath::Max(0.f, Cm - .01f) / TowerTactics::CmPerAP(bSneaking)) : 0;
+	return InFight() ? TowerTactics::ExtraAP(WeightedDistance, Cm, bSneaking) : 0;
+}
+
+float UTowerRun::BaseRemainingAfter(float Cm) const
+{
+	const double Used = WeightedDistance + SpentDistance * TowerTactics::Rate(bWalkQuiet);
+	return float(FMath::Max(0., TowerTactics::FreeMove - Used - Cm * TowerTactics::Rate(bSneaking)));
+}
+
+float UTowerRun::MoveRemaining() const
+{
+	if (bWalkCost) return float(FMath::Max(0., MoveLimit - SpentDistance));
+	return float(TowerTactics::WalkLimit(WeightedDistance, AP, bSneaking));
 }
 
 bool UTowerRun::PointsFor(int32 Cost)
 {
-	if (InTransition()) return false;
+	if (InTransition() || Busy()) return false;
 	if (!InFight()) return true;
 	if (Foes()->EnemyTurn()) return false;
 	if (Cost <= AP) return true;
@@ -487,12 +554,18 @@ void UTowerRun::Pay(int32 Cost)
 	if (InFight()) AP = FMath::Max(0, AP - Cost);
 }
 
-void UTowerRun::BeginMove(float Centimeters)
+void UTowerRun::BeginMove(float Centimeters, int32 FollowAP)
 {
+	if (!Enabled) return; // Geometry and control maps don't install a gameplay controller.
 	StrikeLeg = 0;
+	StrikeTarget.Reset();
+	bPaidApproach = false;
+	QuoteAP = -1;
 	PC->UpdateWalkSpeed();
 	Pending = INDEX_NONE;
 	if (!InFight()) return;
+	bWalkQuiet = bSneaking;
+	MoveLimit = TowerTactics::WalkLimit(WeightedDistance, AP - FollowAP, bWalkQuiet);
 	Reserved = PathCost(Centimeters);
 	Pay(Reserved);
 	bWalkCost = true;
@@ -500,22 +573,55 @@ void UTowerRun::BeginMove(float Centimeters)
 	SpentDistance = 0;
 }
 
+void UTowerRun::TrackMove(float Delta)
+{
+	// The displacement sampled before input may belong to the previous frame.
+	// A frame following a hitch must not mistake a long walking step for a teleport.
+	PreviousWalkTick = WalkTick;
+	WalkTick = Delta;
+	if (!bWalkCost) return;
+	const FVector Now = PC->GetNavAgentLocation();
+	const double Length = FVector::Dist2D(Now, MoveFeet);
+	if (Length > FMath::Max(55.f, FMath::Max(PreviousWalkTick, Delta) * 600.f))
+	{
+		// A teleport cannot complete an approach or spend movement.
+		PC->CancelMove();
+		return;
+	}
+	const double Left = FMath::Max(0., MoveLimit - SpentDistance);
+	const bool bBlocked = FurnitureBlocks(MoveFeet, Now, 40.f);
+	if (Length > Left + .01 / TowerTactics::Rate(bWalkQuiet) || bBlocked)
+	{
+		const double Safe = bBlocked ? 0. : Left;
+		const FVector Stop = MoveFeet + (Now - MoveFeet).GetSafeNormal2D() * Safe;
+		PC->GetPawn()->AddActorWorldOffset(FVector(Stop.X - Now.X, Stop.Y - Now.Y, 0.));
+		SpentDistance += Safe;
+		PC->CancelMove();
+		Notice(TEXT("경로가 바뀌어 이동을 멈췄다."));
+		return;
+	}
+	SpentDistance += Length;
+	MoveFeet = Now;
+}
+
 void UTowerRun::FinishMove()
 {
 	if (!bWalkCost) return;
-	// Keep the quoted path cost on arrival, even if the navigation tolerance
-	// stopped the pawn a few centimetres short of a whole-metre boundary.
-	if (InFight() && !PC->PathFollower->DidMoveReachGoal())
-	{
-		SpentDistance += float(FVector::Dist2D(PC->GetNavAgentLocation(), MoveFeet));
-		AP = FMath::Min(10, AP + FMath::Max(0, Reserved - PathCost(SpentDistance)));
-	}
+	const int32 Actual = TowerTactics::ExtraAP(WeightedDistance, SpentDistance, bWalkQuiet);
+	WeightedDistance += SpentDistance * TowerTactics::Rate(bWalkQuiet);
+	AP = FMath::Clamp(AP + Reserved - Actual, 0, TowerTactics::PlayerAP);
+	SpentDistance = 0.;
+	Reserved = 0;
+	RangeAP = QuoteAP = -1;
 	bWalkCost = false;
 }
 
 void UTowerRun::CancelPending()
 {
+	if (!Enabled) return;
 	StrikeLeg = 0;
+	StrikeTarget.Reset();
+	bPaidApproach = false;
 	PC->UpdateWalkSpeed();
 	Pending = INDEX_NONE;
 	FinishMove();
@@ -531,7 +637,7 @@ void UTowerRun::DoorAction(int32 DoorIndex)
 
 void UTowerRun::UpdateRange()
 {
-	if (!InFight() || Foes()->EnemyTurn() || PC->IsMovingOnPath() || AP == 0)
+	if (!InFight() || Foes()->EnemyTurn() || PC->IsMovingOnPath() || MoveRemaining() <= 0.f)
 	{
 		MoveBoundary.Reset();
 		RangeAP = -1;
@@ -561,12 +667,12 @@ void UTowerRun::UpdateRange()
 	{
 		const int32 Index = (I % RaysPerFrame) * (RayCount / RaysPerFrame) + Offsets[I / RaysPerFrame];
 		const FVector Ray = FRotator(0, Index * (360. / RayCount), 0).Vector();
-		float Low = 0, High = AP * TowerTactics::CmPerAP(bSneaking);
+		float Low = 0, High = MoveRemaining();
 		for (int32 N = 0; N < 5; ++N)
 		{
 			const float Mid = (Low + High) * .5f;
 			const FVector Probe = RangeOrigin + Ray * Mid;
-			if (!PC->IsPointVisible(Probe))
+			if (!PC->IsPointVisible(Probe) || PC->OccupiedGoal(Probe))
 			{
 				High = Mid;
 				continue;
@@ -576,7 +682,7 @@ void UTowerRun::UpdateRange()
 			FVector Hit;
 			FNavigationRaycastAdditionalResults Result;
 			const bool bDirect = !Data->Raycast(LastFeet, Probe, Hit, &Result, Data->GetDefaultQueryFilter(), PC.Get())
-				&& Result.bIsRayEndInCorridor;
+				&& Result.bIsRayEndInCorridor && !FurnitureBlocks(LastFeet, Probe, 40.f);
 			const float Len = bDirect ? float(FVector::Dist2D(LastFeet, Probe)) : PC->RouteLength(Probe);
 			if (Len >= 0 && PathCost(Len) <= AP) Low = Mid;
 			else High = Mid;

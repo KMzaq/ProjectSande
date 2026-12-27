@@ -133,6 +133,7 @@ namespace TowerSpace
 				{
 					const FBox Box = It->GetComponentsBoundingBox();
 					Link.OriginalWall = FBox2D(FVector2D(Box.Min), FVector2D(Box.Max));
+					Link.ShellWall = *It;
 					++WallsFound;
 				}
 				Link.Exterior.Add(*It);

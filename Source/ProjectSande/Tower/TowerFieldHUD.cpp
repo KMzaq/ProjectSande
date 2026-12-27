@@ -1,4 +1,5 @@
 #include "TowerRun.h"
+#include "TowerHUD.h"
 #include "TowerEncounter.h"
 #include "TowerPlayerController.h"
 #include "TowerSightComponent.h"
@@ -114,6 +115,7 @@ namespace TowerField
 		void TurnOrder();
 		void Header();
 		void Status();
+		void Preview(const FTowerHUDPreview& Q);
 		void Actions();
 		void World();
 		void Callout(FVector2D At, const FString& Name, FLinearColor Accent, int32 Health = INDEX_NONE,
@@ -142,7 +144,8 @@ namespace TowerField
 		const TCHAR* Title = Entering ? Foes.OpeningTitle() : (Foes.WasEscape() ? TEXT("추격을 따돌렸다") : TEXT("전투 종료"));
 		FString Detail = TEXT("탐색 재개");
 		if (Ambush) Detail = TEXT("상대의 기습 후 내 차례");
-		else if (Entering) Detail = FString::Printf(TEXT("내 차례   /   %d AP"), Run.AP);
+		else if (Entering) Detail = FString::Printf(TEXT("내 차례   /   기본 이동 %.1f m   /   %d AP"),
+			Run.BaseRemaining()*.01 / TowerTactics::Rate(Run.bSneaking), Run.AP);
 		Rect(Middle-206, Y-42, 412, 84, Panel);
 		Rect(Middle-206, Y-42, 412, 2, Accent);
 		Label(Title, Middle, Y-12, 21, White, true, true, 376);
@@ -157,7 +160,10 @@ namespace TowerField
 		const bool Enemy = Foes.EnemyTurn();
 		const bool Listener = Enemy && Foes.ListenerActing();
 		const bool Ambush = Foes.OpeningReaction();
-		const int32 Count = 1 + int32(Ambush) + int32(Foes.WalkerJoined()) + int32(Foes.ListenerJoined());
+		const bool KnownWalker = bShowWalker && Foes.WalkerJoined();
+		const bool KnownListener = bShowListener && Foes.ListenerJoined();
+		// Never add an icon merely because a noise recruited someone out of sight.
+		const int32 Count = 1 + int32(Ambush) + int32(KnownWalker) + int32(KnownListener);
 		const float SlotWidth = 354.f / Count;
 		Card(L, 24, 450, 62, Enemy ? Coral : Sea);
 		Label(FString::Printf(TEXT("%02d 라운드"), Foes.TurnNumber()), L+48, 41, 11, White, true, true, 78);
@@ -178,11 +184,8 @@ namespace TowerField
 		};
 		if (Ambush) Slot(TEXT("기습"), true, Lilac);
 		Slot(TEXT("나"), !Enemy, Sea);
-		if (Foes.WalkerJoined()) Slot(bShowWalker ? TEXT("배회자") : TEXT("기척"), Enemy && !Listener && !Ambush, Coral);
-		if (Foes.ListenerJoined())
-		{
-			Slot(bShowListener ? TEXT("청취자") : TEXT("기척"), Listener, bShowListener ? Lilac : Coral);
-		}
+		if (KnownWalker) Slot(TEXT("배회자"), Enemy && !Listener && !Ambush, Coral);
+		if (KnownListener) Slot(TEXT("청취자"), Listener, Lilac);
 
 		const bool Clear = Foes.LostContact();
 		const FLinearColor StatusColor = Clear ? Sea : Gold;
@@ -235,6 +238,15 @@ namespace TowerField
 			Card((W-WidthNeeded)/2, 92, WidthNeeded, 35, Accent);
 			Label(Run.Message, W/2, 109, 12, White, true, true, WidthNeeded-24);
 		}
+		FVector Start, End;
+		if (Foes.ChargeLine(Start, End))
+		{
+			const float Top = Run.NoticeTime > 0 ? 133 : 92;
+			Card(W/2-149, Top, 298, 31, Coral);
+			Label(bShowWalker ? TEXT("다음 차례 돌진    /    폭 0.9 m") : TEXT("다음 차례 돌진    /    마지막 확인 방향"),
+				W/2, Top+15, 11.5f, Coral, true, true, 274);
+			Occupied.Emplace(FVector2D(W/2-155, Top-3), FVector2D(W/2+155, Top+34));
+		}
 	}
 
 	void FView::Status()
@@ -277,13 +289,68 @@ namespace TowerField
 		}
 	}
 
+	void FView::Preview(const FTowerHUDPreview& Q)
+	{
+		if (Q.Title.IsEmpty()) return;
+		const float Width = Q.bHasRoute ? 300.f : 268.f;
+		const float X = W - 26 - Width;
+		const float Bottom = H - (bTacticalView ? 162 : PC.ShowHints() ? 123 : 24);
+		const bool Combat = Run.InFight();
+		const bool Failed = !Q.Reason.IsEmpty();
+		const FLinearColor Accent = Failed ? Coral : Q.bConfirm ? Gold : Sea;
+		const int32 Cost = Q.MoveAP + Q.ActionAP;
+		FString Price;
+		if (Combat && Q.bHasRoute && !Q.Verb.IsEmpty())
+			Price = FString::Printf(TEXT("이동 %d AP   +   %s %d AP"), Q.MoveAP, *Q.Verb, Q.ActionAP);
+		else if (Combat && !Q.Verb.IsEmpty())
+			Price = FString::Printf(TEXT("%s  %d AP"), *Q.Verb, Q.ActionAP);
+		else if (Combat) Price = FString::Printf(TEXT("이동  %d AP"), Q.MoveAP);
+		else if (!Q.Verb.IsEmpty()) Price = Q.Verb + TEXT("  0 AP");
+
+		FString Details = Q.Effect;
+		if (Q.NoiseRadius > 0.f)
+		{
+			if (!Details.IsEmpty()) Details += TEXT("    /    ");
+			Details += FString::Printf(TEXT("최대 소음 %.1f m"), Q.NoiseRadius*.01);
+		}
+		const bool ShowBudget = Combat && !Failed;
+		const bool ShowDetails = !Failed && !Details.IsEmpty();
+		const float Height = 57 + (!Price.IsEmpty() ? 22 : 0) + (ShowBudget ? 22 : 0) + (ShowDetails ? 22 : 0);
+		const float Y = Bottom - Height;
+		Occupied.Emplace(FVector2D(X-6,Y-5), FVector2D(X+Width+6,Bottom+6));
+		Card(X, Y, Width, Height, Accent);
+		Label(Q.Title, X+15, Y+17, 12.5f, Accent, false, true, Q.bHasRoute ? 176 : 236);
+		if (Q.bHasRoute)
+			Label(FString::Printf(TEXT("%s %.2f m"), Q.bQuiet ? TEXT("조용히") : TEXT("보통"), Q.Walk*.01),
+				X+Width-54, Y+17, 11, White, true, true, 80);
+		float LineY = Y+40;
+		if (!Price.IsEmpty())
+		{
+			Label(Price, X+15, LineY, 11, White, false, true, 238);
+			LineY += 22;
+		}
+		if (ShowBudget)
+		{
+			const double Base = Run.BaseRemainingAfter(Q.Walk) / TowerTactics::Rate(Q.bQuiet);
+			Label(FString::Printf(TEXT("남는 기본 이동 %.2f m     %d / %d AP"), Base*.01, Run.AP-Cost, TowerTactics::PlayerAP),
+				X+15, LineY, 11, White, false, false, 238);
+			LineY += 22;
+		}
+		if (ShowDetails) Label(Details, X+15, LineY, 11, Gold, false, false, 238);
+		const FString Prompt = Failed ? FString(TEXT("×    ")) + Q.Reason :
+			Q.bCheckDirection ? TEXT("좌클릭  전도 방향 확인") :
+			Q.bConfirm ? TEXT("좌클릭  확정      우클릭  취소") : TEXT("좌클릭  실행      우클릭  취소");
+		Label(Prompt, X+15, Bottom-14, 11, Failed ? Coral : Muted, false, Failed, 238);
+	}
+
 	void FView::Actions()
 	{
 		const float Y = H-64;
 		const bool Combat = Run.InFight();
 		const bool Enemy = Combat && Foes.EnemyTurn();
-		const bool CanAct = Run.CanWalk();
-		const bool Ready = CanAct && !PC.IsMovingOnPath() && Run.Target == ETowerItem::None;
+		const bool Selecting = Run.Target != ETowerItem::None || Run.FixtureAim != INDEX_NONE;
+		const bool CanAct = Run.CanWalk() && !Selecting;
+		const bool Ready = CanAct && !PC.IsMovingOnPath();
 		const bool ShowCommands = PC.ShowHints() || Combat;
 		const float SneakX = W/2 - (ShowCommands ? CommandHalfWidth : SneakWidth/2);
 		const TCHAR* Footing = Run.bSneaking ? TEXT("조용히 걷기  켬") :
@@ -293,13 +360,13 @@ namespace TowerField
 		{
 			const float Left = SneakX+SneakWidth+4;
 			Button(Left, Y, 128, TEXT("E"), TEXT("상호작용"), ETowerAction::Interact, Sea, CanAct);
-			Button(Left+132, Y, 106, TEXT("TAB"), TEXT("가방"), ETowerAction::Bag, Sea, !Enemy);
-			Button(Left+242, Y, 94, TEXT("J"), TEXT("기록"), ETowerAction::Journal);
+			Button(Left+132, Y, 106, TEXT("TAB"), TEXT("가방"), ETowerAction::Bag, Sea, !Enemy && !Run.Busy());
+			Button(Left+242, Y, 94, TEXT("J"), TEXT("기록"), ETowerAction::Journal, Sea, !Run.Busy());
 			Rect(Left+340, Y, 110, 40, Panel);
 			Rect(Left+349, Y+9, 40, 22, Run.bHighlight ? Sea : Key);
 			Label(TEXT("ALT"), Left+369, Y+20, 10, Run.bHighlight ? Panel : Sea, true, true);
 			Label(TEXT("강조"), Left+396, Y+20, 11.5f, White, false, true);
-			Button(Left+454, Y, 110, TEXT("ESC"), Run.Target != ETowerItem::None ? TEXT("취소") : TEXT("메뉴"), ETowerAction::Pause);
+			Button(Left+454, Y, 110, TEXT("ESC"), Selecting ? TEXT("취소") : TEXT("메뉴"), ETowerAction::Pause);
 		}
 		if (Combat)
 		{
@@ -308,7 +375,7 @@ namespace TowerField
 			const bool Listener = Enemy && Foes.ListenerActing();
 			const bool Hidden = Enemy && !(Listener ? bShowListener : bShowWalker);
 			const FLinearColor Turn = !Enemy ? Sea : (Listener && !Hidden ? Lilac : Coral);
-			const TCHAR* ActorName = !Enemy ? TEXT("내 차례") : Hidden ? TEXT("기척") : Listener ? TEXT("청취자") : TEXT("배회자");
+			const TCHAR* ActorName = !Enemy ? TEXT("내 차례") : Hidden ? TEXT("상대 차례") : Listener ? TEXT("청취자") : TEXT("배회자");
 			Card(L, T, 216, 40, Turn);
 			Label(ActorName, L+14, T+(Hidden ? 20 : 14), 12, Turn, false, true);
 			if (Hidden)
@@ -319,7 +386,7 @@ namespace TowerField
 			else
 			{
 				const int32 Points = Enemy ? Foes.EnemyAP() : Run.AP;
-				const int32 MaxPoints = !Enemy ? 10 : Listener ? 6 : 8;
+				const int32 MaxPoints = !Enemy ? TowerTactics::PlayerAP : Listener ? 6 : 8;
 				Label(FString::Printf(TEXT("%d / %d AP"), Points, MaxPoints), L+161, T+14, 11, White, true, true, 82);
 				const float Step = 190.f / MaxPoints;
 				for (int32 I = 0; I < MaxPoints; ++I) Rect(L+14+I*Step, T+26, Step-2, 6, I < Points ? Turn : Key);
@@ -330,20 +397,34 @@ namespace TowerField
 			const int32 FlashCost = TowerItems::Info(ETowerItem::Lamp).Cost;
 			const bool Flash = CanAct && Run.AP >= FlashCost
 				&& Run.Bag.Has(ETowerItem::Lamp) && Run.Bag.Has(ETowerItem::Cell);
-			Button(L+220, T, 116, TEXT("F"), TEXT("공격  4 AP"), ETowerAction::Attack, Coral, bCanAttack);
+			Button(L+220, T, 116, TEXT("F"), FString::Printf(TEXT("공격  %d AP"), TowerTactics::AttackCost),
+				ETowerAction::Attack, Coral, Ready && bCanAttack);
 			Button(L+340, T, 132, TEXT("Q"), FString::Printf(TEXT("밀치기  %d AP"), TowerTactics::ShoveCost),
 				ETowerAction::Shove, Coral, Shove);
 			Button(L+476, T, 116, TEXT("G"), Run.bGuarding ? TEXT("방어 중") : FString::Printf(TEXT("방어  %d AP"), TowerTactics::GuardCost),
 				ETowerAction::Guard, Sea, Guard, Run.bGuarding);
 			Button(L+596, T, 116, TEXT(""), FString::Printf(TEXT("손전등  %d AP"), FlashCost), ETowerAction::Flash, Gold, Flash);
 			Button(L+716, T, 116, TEXT("R"), TEXT("턴 종료"), ETowerAction::EndTurn, Gold, CanAct);
-			Card(26, H-155, 268, 33, Turn);
-			Label(FString::Printf(TEXT("이동  %d AP / m     문 조작  1 AP"), Run.PathCost(100.f)),
-				160, H-139, 11, Run.bSneaking ? Sea : White, true, false, 242);
+			if (!Enemy)
+			{
+				// Both amounts are physical distances at the selected pace. Already
+				// purchased partial metres remain available even with zero AP.
+				const double Free = Run.BaseRemaining() / TowerTactics::Rate(Run.bSneaking);
+				Card(26, H-180, 268, 58, Sea);
+				Label(FString::Printf(TEXT("기본 %.2f m    /    최대 %.2f m"), Free*.01, Run.MoveRemaining()*.01),
+					160, H-163, 12, White, true, true, 239);
+				Rect(44, H-141, 18, 2, Sea);
+				Label(TEXT("기본 이동"), 70, H-140, 10.5f, Muted);
+				for (int32 I = 0; I < 3; ++I) Rect(148+I*7, H-141, 4, 2, White);
+				Label(FString::Printf(TEXT("추가  %.1f m / AP"), TowerTactics::CmPerAP(Run.bSneaking)*.01),
+					177, H-140, 10.5f, Muted, false, false, 101);
+			}
 		}
-		if (Run.Target != ETowerItem::None)
+		if (Selecting)
 		{
-			const FString Tip = FString::Printf(TEXT("%s    /    8 m 안의 보이는 바닥 클릭      ESC  취소"), TowerItems::Info(Run.Target).Title);
+			const FString Tip = Run.FixtureAim != INDEX_NONE ? FString(TEXT("전도 방향 확인    /    좌클릭  확정      ESC  취소")) :
+				FString::Printf(TEXT("%s    /    %s      ESC  취소"), TowerItems::Info(Run.Target).Title,
+					Run.bThrowing ? TEXT("0.5~6 m 안의 바닥에 던지기") : TEXT("8 m 안의 보이는 바닥에 배치"));
 			const float Top = Combat ? H-164 : H-115;
 			Card(W/2-213, Top, 426, 36, Gold);
 			Label(Tip, W/2, Top+18, 11, Gold, true, true, 400);
@@ -356,9 +437,11 @@ namespace TowerField
 		const double Width = FMath::Clamp(Measure(Name, 11)+26.f, 80.f, 266.f);
 		const double Height = Health == INDEX_NONE ? 28 : 34;
 		// Fixed candidate order keeps captions still while the pointer moves over a prop.
-		const double Shift = Width/2 + 18;
+		// If the turn order or a notification occupies the space above an
+		// enemy, put its label to the side before covering the target itself.
+		const double Shift = Width/2 + (Spot == INDEX_NONE ? 42 : 18);
 		for (FVector2D Offset : {FVector2D(0,-32), FVector2D(Shift,-16), FVector2D(-Shift,-16),
-			FVector2D(0,-68), FVector2D(0,40), FVector2D(Shift,25), FVector2D(-Shift,25), FVector2D(0,-106)})
+			FVector2D(0,-68), FVector2D(Shift,25), FVector2D(-Shift,25), FVector2D(0,-106), FVector2D(0,40)})
 		{
 			const FVector2D Corner(FMath::Clamp(At.X+Offset.X-Width/2, 10., W-10.-Width), At.Y+Offset.Y-Height/2);
 			const FBox2D Box(Corner, Corner+FVector2D(Width, Height));
@@ -377,7 +460,7 @@ namespace TowerField
 			if (Spot != INDEX_NONE || Attack)
 			{
 				Run.Buttons.Add(FTowerButton{FBox2D(Box.Min*S, Box.Max*S), Run.Page,
-					Attack ? ETowerAction::Attack : ETowerAction::Interact, Spot, Run.CanWalk()});
+					Attack ? ETowerAction::Attack : ETowerAction::Interact, Spot, Attack ? bCanAttack : Run.CanWalk()});
 			}
 			return;
 		}
@@ -392,7 +475,7 @@ namespace TowerField
 		Occupied.Emplace(FVector2D(Feet.X-40, Head.Y-12), FVector2D(Feet.X+40, Feet.Y+45));
 		Occupied.Emplace(FVector2D(0, 0), FVector2D(235, PC.IsCameraFollowing() ? 91 : 130));
 		Occupied.Emplace(FVector2D(W-485, 0), FVector2D(W, 134));
-		Occupied.Emplace(FVector2D(0, H-(Run.InFight() ? 163 : 121)), FVector2D(300, H));
+		Occupied.Emplace(FVector2D(0, H-(Run.InFight() ? 186 : 121)), FVector2D(300, H));
 		// The tactical noise readout sits just above the legend.
 		if (bTacticalView || PC.ShowHints())
 			Occupied.Emplace(FVector2D(W-300, H-(bTacticalView ? 163 : 121)), FVector2D(W, H));
@@ -400,37 +483,38 @@ namespace TowerField
 		Occupied.Emplace(FVector2D(W/2-Half, H-(Run.InFight() ? 120 : 70)), FVector2D(W/2+Half, H));
 		if (Run.InFight()) Occupied.Emplace(FVector2D(W/2-230, 18), FVector2D(W/2+230, 92));
 		if (Run.NoticeTime > 0) Occupied.Emplace(FVector2D(W/2-332, 85), FVector2D(W/2+332, 134));
-		if (Run.Target != ETowerItem::None)
+		const bool Selecting = Run.Target != ETowerItem::None || Run.FixtureAim != INDEX_NONE;
+		if (Selecting)
 			Occupied.Emplace(FVector2D(W/2-222, H-(Run.InFight() ? 172 : 123)), FVector2D(W/2+222, H));
 		for (FVector Point : Run.MoveBoundary)
 		{
 			if (!PC.IsPointVisible(Point) || FVector::DistSquared2D(Base, Point) < 2304.) continue;
 			const FVector2D P = Project(Point + FVector(0, 0, 2));
+			if (Occupied.ContainsByPredicate([&](const FBox2D& Area) { return Area.IsInside(P); })) continue;
 			Rect(P.X-2.5, P.Y-2.5, 5, 5, Panel);
 			Rect(P.X-1.5, P.Y-1.5, 3, 3, Sea);
 		}
 
 		if (bShowWalker)
 		{
-			const bool Ready = Run.CanWalk() && Run.Target == ETowerItem::None;
-			const bool Opening = Ready && !Run.InFight() && Foes.CanOpenStrike();
-			const bool Approach = Ready && !Run.InFight() && !Opening && Foes.CanApproachStrike();
-			const bool Attack = Ready && bCanAttack;
+			const bool Attack = bCanAttack && !Selecting;
 			FString Text = FString::Printf(TEXT("배회자    %d / 60"), Foes.WalkerHP());
-			if (Opening) Text = TEXT("배회자    F / 클릭   선제공격  0 AP");
-			else if (Approach) Text = TEXT("배회자    F / 클릭   접근 후 선제공격");
-			else if (Foes.StunTurns()) Text += TEXT("    기절");
+			if (Foes.IsDown()) Text += TEXT("    넘어짐");
+			if (Foes.StunTurns()) Text += TEXT("    기절");
 			else if (Foes.IsDazed()) Text += TEXT("    둔화");
-			else if (Run.bHoverEnemy && Attack) Text += TEXT("    F  공격");
+			if (Attack && !Run.InFight())
+				Text += Run.AttackPreview().Distance > 0.f ? TEXT("    F  접근 후 선제공격") : TEXT("    F  선제공격");
+			else if (Run.bHoverEnemy && Attack)
+				Text += Run.AttackPreview().Distance > 0.f ? TEXT("    F  접근 후 공격") : TEXT("    F  공격");
 			Callout(Project(Foes.Walker()->GetActorLocation() + FVector(0, 0, 176)),
-				Text, Coral, Foes.WalkerHP(), INDEX_NONE, Opening || Approach || Attack);
+				Text, Coral, Foes.WalkerHP(), INDEX_NONE, !Selecting && Run.CanAim());
 		}
 		if (bShowListener)
 		{
 			Callout(Project(Foes.Listener()->GetActorLocation() + FVector(0, 0, 243)),
 				Foes.IsLured() ? TEXT("청취자    유인 중") : TEXT("청취자"), Lilac);
 		}
-		if (Run.Target != ETowerItem::None) return;
+		if (Selecting || Run.Busy()) return;
 		const int32 Near = Run.Nearest();
 		const int32 Focus = Run.bHoverEnemy ? INDEX_NONE : Run.Hover;
 		const bool Hints = PC.ShowHints();
@@ -498,7 +582,8 @@ namespace TowerField
 	}
 }
 
-void DrawTowerField(AHUD& Hud, UCanvas* Surface, ATowerPlayerController& PC, UTowerRun& Run, float S, FVector2D Mouse)
+void DrawTowerField(AHUD& Hud, UCanvas* Surface, ATowerPlayerController& PC, UTowerRun& Run, float S,
+	FVector2D Mouse, const FTowerHUDPreview& Quote)
 {
 	if (S <= 0 || !Run.Foes()) return;
 	TowerField::FView View{Hud, Surface, PC, Run, *Run.Foes(), S, Surface->SizeX/S, Surface->SizeY/S, Mouse, {}};
@@ -510,11 +595,12 @@ void DrawTowerField(AHUD& Hud, UCanvas* Surface, ATowerPlayerController& PC, UTo
 	// One visibility decision per actor for the order strip, controls and world labels.
 	View.bShowWalker = View.Seen(View.Foes.Walker());
 	View.bShowListener = View.Seen(View.Foes.Listener());
-	View.bCanAttack = View.bShowWalker && Run.InFight() && Run.CanWalk() && Run.AP >= 4 && View.Foes.CanStrike();
+	View.bCanAttack = View.bShowWalker && Run.CanAttack();
 	View.bTacticalView = PC.TacticalView();
 	View.Edges();
-	View.World();
 	View.Header();
+	View.Preview(Quote);
+	View.World();
 	View.Status();
 	View.Actions();
 }

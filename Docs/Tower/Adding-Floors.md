@@ -47,6 +47,7 @@ namespace TowerFloors
 - `ATowerControlsGameMode`를 사용하고 시작 위치는 레벨의 `PlayerStart`로 정한다. 이동 가능한 바닥에는 충돌과 `TowerFloor` 태그가 필요하다. 이동 구간 전체가 내비게이션 범위에 들어가야 한다.
 - 좌표는 cm다. 한 레벨은 XY 평면 하나를 사용하며 바닥 표면은 Z=0이다. 원점 기준 시야 반경의 기본값은 각 축 ±2304cm다. 필요하면 `Space.MaskHalfExtent`를 늘린다. 텍스처는 768×768이므로 범위가 커지면 시야 경계의 정밀도가 떨어진다.
 - 가리는 벽과 기둥에는 `TowerWall`을 붙인다. 판정은 축에 정렬된 경계를 쓴다. 미닫이문은 이동 가능한 패널에 `TowerDoor`와 방 ID를 연속된 태그로 넣는다. 위 예시의 ID는 `bay`다. 긴 변을 따라 X 또는 Y의 양의 방향으로 열리므로 옆 공간을 비운다.
+- 닫힌 문의 중심선을 해당 방 경계에 맞춘다. 첫 방문 전에는 문 폭 안에서 방 안쪽 면으로부터 120cm까지만 보이므로 이 구간에 클릭 가능한 바닥을 확보한다. 캐릭터가 방에 들어가면 해당 방 ID에 연결된 모든 문에서 이 제한이 풀린다. 벽과 닫힌 문은 계속 시야를 가린다. 방 ID와 연결되지 않은 문은 기존 시야를 따른다.
 - `Space.Rooms`는 첫 방문을 판정하는 직사각형 목록이다. ID는 고유하며 숫자일 필요가 없다. 문과 방의 배열 순서는 무관하다. 문이 없는 방도 가능하다. 경계선은 제외하고 여러 방이 겹치면 첫 번째가 선택된다. 시작 방은 방문한 상태로 등록한다.
 - `Space.Areas`는 방 밖 위치에 이름을 붙인다. `Halls`는 발소리와 사건에서 복도로 판정할 구역이다. 이름만 붙인 곳에는 첫 방문 비용이 들지 않는다. 실내를 추가 연결할 때만 `PrepareLink`를 지정한다.
 - `Placements`의 위치는 조사 판정의 중심이다. 전화기와 출구 등 `Shape`가 비어 있는 고정 시설은 레벨에 외형을 배치한다. 낱개 물건은 아이템에 맞는 모델을 자동으로 만든다. `SoundOffset`은 비상벨을 울리는 지점과 전술 시야 예고에 같이 적용된다.
@@ -64,8 +65,31 @@ namespace TowerFloors
 
 현재 전투는 배회자와 청취자 각 한 개체, 전화는 한 관계를 관리한다. 새 종류의 사건이나 여러 독립적인 통화 상대, 층 사이의 소지품 승계는 별도 기능이다. 공용 소품은 기존 `Environment/Apartment` 폴더의 재질 에셋을 참조하므로 해당 에셋은 유지한다.
 
+## 전투용 가구
+
+`FTowerFloor::Fixtures`는 비워 둬도 된다. [백룸의 Backrooms()](../../Source/ProjectSande/Tower/TowerUnanswered.cpp)에서만 104호 캐비닛 한 대, 정수기 두 대, 복사기 한 대를 등록한다. 아파트 104호의 연결 공간은 이 목록을 사용하지 않는다.
+
+- 같은 층에서 겹치지 않는 ID, 종류, 원본 중심점, 바닥에 평행한 축 방향 단위 벡터, 같은 방 안의 160cm 이내 조작 지점을 지정한다.
+- 기존 캐비닛과 정수기는 정적 메시 이름과 기준점 5cm 이내의 위치로 찾는다. 일치하는 액터가 하나여야 한다. 로그에 `Fixture … skipped`가 남으면 원본 배치와 메시 이름을 확인한다.
+- 복사기는 메시 이름을 비우고 기존 재질과 큐브로 조립한다. 후보 위치 (1685, −570)과 조작 지점 (1685, −684)은 실제 레벨에서 벽과 의자, 앞쪽 1m 접근 공간을 확인해야 한다. 누운 캐비닛의 충돌과 회피 경로, 물웅덩이가 벽에서 끊기는지도 함께 확인한다.
+
+## 월드스캔 배치
+
+상자나 서랍의 물자 배열에 `ETowerItem::Scanner`를 넣으면 가방에서 사용할 수 있다. 두 ‘무응답’ 맵의 101호와 106호 상자가 예시다. 탐지 반경은 기본 1200cm다.
+
+- [TowerWorldScan.cpp](../../Source/ProjectSande/Tower/TowerWorldScan.cpp)가 발동 순간의 시야 마스크를 읽고 [WorldScan](../../Plugins/WorldScan/Source/WorldScan/Public/WorldScanComponent.h)에 표시할 경계 상자를 전달한다. 가구는 중심점, 긴 벽은 구간별로 가림 여부를 판정한다.
+- `TowerWall`, `TowerDoor`, 캐릭터 이동을 막는 정적 메시 가구는 자동 인식한다. 그 밖의 정적 메시는 액터 또는 메시 컴포넌트에 `ScanTarget`을 지정한다. 제외하려면 `NoScan`을 지정한다. 바닥, 플레이어, 시신과 회차 중 생성한 물자·사건은 제외한다.
+- 배회자와 청취자는 `UTowerEncounter`에서 살아 있는 개체만 받아 시야 밖에 있을 때 사용 순간의 위치와 메시 형태를 기록한다. `TowerEnemy` 태그만으로는 시신을 구별할 수 없다. 새 적을 추가할 때는 `StartWorldScan`의 대상 목록에도 등록한다. 스캔 표시는 실제 시야나 공격 판정에 영향을 주지 않는다.
+- 별도 연결된 실내는 그 방에 있을 때만 스캔한다. 바깥에서 기존 외벽을 유지하려면 연결 준비 시 `FLink::ShellWall`에 원래 벽 액터를 저장한다.
+
 ## 검증
 
 등록하지 않은 맵에서는 회차를 시작하지 않는다. 설정 오류가 있으면 로그에서 `Invalid TOWER floor`를 찾는다. 중복 방 ID, 잘못된 경계, 빠진 출구, 연결 정보와 사건 설정을 먼저 확인한다.
+
+공통 오프라인 검사는 `ue.cmd test-combat capture -TestMap Backrooms`, `ue.cmd test-run capture -TestMap Backrooms`, `ue.cmd test-death capture -TestMap Backrooms`로 실행한다. `-TestMap`을 생략하면 아파트를 검사한다. 결과는 각각 `Saved/AgentTools/RunBackrooms`와 `Saved/AgentTools/Run`에 저장한다. 두 맵은 같은 전투 규칙을 검사하며, 104호 공간 연결 유무와 실제 경로 길이, 물자 위치는 각 맵의 구조에 맞게 확인한다.
+
+[104호 전용 검사](../../Source/ProjectSande/Tower/Tests/TowerOfficeTest.cpp)는 `ue.cmd test-office`로 실행한다. `capture`를 붙이면 `Saved/AgentTools/Office`에 화면을 저장한다. 맵은 `/Game/Tower/Maps/Lvl_Backrooms`, 실행 옵션은 `-game -TowerOffline -TowerOfficeTest`다. 맵 이름이 다르면 실패한다.
+
+투척·회수, 복사기 중복 사용, 가구 전도, 물 위 밀치기, 같은 맵 재시작을 독립적인 전투 상황으로 확인한다. 출력에서 `TOWER_OFFICE_TEST`와 실제 맵 경로를 함께 기록한다. 이 검사는 지점 간에 캐릭터를 옮기므로 직접 걷는 동선과 해상도별 표시도 따로 검토한다. 아파트의 `test-combat` 및 `walk-floor` 결과는 백룸 검증에 포함하지 않는다.
 
 빌드 후에는 `Tower.Floors.Profiles` 자동화 검사로 등록과 기본 구성을 확인할 수 있다. `Tools/Backrooms/check_floor.py`는 에디터 없이 백룸의 설계 좌표와 가구 충돌을 정적으로 비교한다. 저장된 레벨과 실제 내비게이션은 플레이로 확인해야 한다. 두 맵에서 시작 위치, 문 양쪽 접근, 첫 방문·재방문, 통화, 전투와 도주, 출구 확정, 같은 맵 재시작을 차례로 확인한다.

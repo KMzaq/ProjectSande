@@ -16,6 +16,7 @@ namespace TowerSpace
 		FVector Threshold = FVector::ZeroVector;
 		FVector2D Size = FVector2D::ZeroVector;
 		TWeakObjectPtr<AActor> Interior;
+		TWeakObjectPtr<AActor> ShellWall;
 		FBox2D OriginalWall = FBox2D(ForceInit);
 		TArray<TWeakObjectPtr<AActor>> Exterior;
 		TArray<TWeakObjectPtr<AActor>> Window;

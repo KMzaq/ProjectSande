@@ -32,6 +32,18 @@ FString FTowerFloor::ValidationError() const
 		bExit |= P.Type == ETowerSpot::Exit;
 	}
 	if (!bExit) return TEXT("Missing floor exit");
+	TSet<FName> FixtureIds;
+	for (const FTowerFixture& F : Fixtures)
+	{
+		if (F.Id.IsNone() || FixtureIds.Contains(F.Id)) return TEXT("Invalid or repeated fixture id: ") + F.Id.ToString();
+		FixtureIds.Add(F.Id);
+		if (!InMask(FVector2D(F.Origin)) || !InMask(FVector2D(F.Approach)) ||
+			FVector::Dist2D(F.Origin, F.Approach) > 160. || Space.FindRoomAt(FVector2D(F.Origin)) == INDEX_NONE ||
+			Space.FindRoomAt(FVector2D(F.Origin)) != Space.FindRoomAt(FVector2D(F.Approach)) ||
+			!F.Direction.IsNormalized() || !FMath::IsNearlyZero(F.Direction.Z) ||
+			!FMath::IsNearlyZero(F.Direction.X * F.Direction.Y) || F.Mesh.IsNone() != (F.Kind == ETowerFixture::Copier))
+			return TEXT("Invalid fixture geometry or source: ") + F.Id.ToString();
+	}
 	if (DropZones.Num() > ExtraLoot.Num()) return TEXT("Too few bonus items for the drop zones");
 	for (const FTowerDropZone& Zone : DropZones)
 	{

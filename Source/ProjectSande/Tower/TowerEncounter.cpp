@@ -2,15 +2,20 @@
 #include "TowerFloor.h"
 #include "TowerPieces.h"
 #include "TowerPlayerController.h"
+#include "TowerRun.h"
 #include "TowerSightComponent.h"
 #include "TowerTactics.h"
 
 #include "CollisionShape.h"
-#include "Engine/HitResult.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Pawn.h"
+#include "Sound/SoundWave.h"
+#include "UObject/ConstructorHelpers.h"
 #include "NavigationData.h"
 #include "NavigationSystem.h"
+#include "NavMesh/NavMeshPath.h"
 
 namespace TowerEncounter
 {
@@ -26,8 +31,28 @@ namespace TowerEncounter
 	}
 }
 
+UTowerEncounter::UTowerEncounter()
+{
+	static ConstructorHelpers::FObjectFinder<USoundWave> Slide(TEXT("/Game/Tower/Audio/SW_DoorClose"));
+	Friction = Slide.Object;
+}
+
 void UTowerEncounter::Start(ATowerPlayerController* PC, UTowerPieces* Pieces, int32 Seed)
 {
+	if (bHeroDying && Player == PC && PC->GetPawn())
+	{
+		PC->GetPawn()->SetActorEnableCollision(true);
+		if (ACharacter* Character = PC->GetCharacter()) Character->GetCharacterMovement()->SetMovementMode(MOVE_Walking);
+	}
+	if (Fallen.IsValid()) Fallen->Destroy();
+	Fallen.Reset();
+	HoveredShove.Reset();
+	Motion = TowerMotion::FAction();
+	bChargeReady = bNewCooldown = bHeroDying = bDown = bListenerHeardLure = false;
+	ChargeCooldown = 0;
+	InvestigationLeft = DownTime = FallWeight = FallenAge = 0.f;
+	HeroHitAge = -1.f;
+	Pieces->ResetHeroPose();
 	if (Walker()) Walker()->Destroy();
 	if (Listener()) Listener()->Destroy();
 	Roamer.Reset();
@@ -56,6 +81,7 @@ void UTowerEncounter::Start(ATowerPlayerController* PC, UTowerPieces* Pieces, in
 
 void UTowerEncounter::SpawnWalker(FVector Ground)
 {
+	FallWeight = 0.f;
 	const FTowerWalkerPlacement& Route = Placement->Walker.GetValue();
 	const FVector Facing = bTowardStart ? Route.PatrolStart - Route.PatrolEnd : Route.PatrolEnd - Route.PatrolStart;
 	Roamer = Art->Create(TEXT("Walker"), Ground, float(Facing.Rotation().Yaw));
@@ -77,7 +103,7 @@ void UTowerEncounter::WakeListener()
 		Listener()->Tags.AddUnique(TEXT("TowerEnemy"));
 		Listener()->SetActorHiddenInGame(!Player->IsPointVisible(Guard.GuardPoint));
 		LastHeard = Guard.GuardPoint;
-		if (SoundRemaining > 0.f && !Hears(Listener(), SoundOrigin, TowerTactics::AlarmReach)) SoundRemaining = 0.f;
+		bListenerHeardLure = SoundRemaining > 0.f && Hears(Listener(), SoundOrigin, TowerTactics::AlarmReach);
 	}
 }
 
@@ -123,6 +149,17 @@ void UTowerEncounter::ProvokeFromPhone()
 
 void UTowerEncounter::Noise(FVector Point, float Seconds)
 {
+	if (IsLured() && Placement && Placement->Listener.IsSet())
+		LastHeard = Placement->Listener.GetValue().GuardPoint;
+	bListenerHeardLure = false;
+	InvestigationLeft = 0.f;
+	if (WalkerTarget == EStimulus::Distraction)
+	{
+		if (Walker()) LastStimulus = Walker()->GetActorLocation();
+		SearchRemaining = 0.f;
+		WalkerTarget = EStimulus::Other;
+		RoamTrail.Invalidate();
+	}
 	SoundOrigin = FVector(Point.X, Point.Y, 0);
 	SoundRemaining = FMath::Max(0.f, Seconds);
 	ListenTrail.Invalidate();
@@ -132,13 +169,36 @@ void UTowerEncounter::Noise(FVector Point, float Seconds)
 		CombatNoise(SoundOrigin, TowerTactics::AlarmReach, EStimulus::Distraction);
 		return;
 	}
-	if (Listener() && !Hears(Listener(), SoundOrigin, TowerTactics::AlarmReach)) SoundRemaining = 0.f;
+	bListenerHeardLure = Hears(Listener(), SoundOrigin, TowerTactics::AlarmReach);
 	// Use the same maximum sound distance as the tactical preview and combat.
 	if (Hears(Walker(), SoundOrigin, TowerTactics::AlarmReach, &RoamTrail))
 	{
 		LastStimulus = SoundOrigin;
 		WalkerTarget = EStimulus::Distraction;
 		SearchRemaining = Seconds;
+	}
+}
+
+void UTowerEncounter::InstantNoise(FVector Point, float Reach)
+{
+	if (!Player || Reach <= 0.f) return;
+	if (bCombat)
+	{
+		CombatNoise(Point, Reach);
+		return;
+	}
+	// An impact is investigable but never replaces a persistent sound source.
+	if (!(WalkerTarget == EStimulus::Distraction && SearchRemaining > 0.f)
+		&& Hears(Walker(), Point, Reach, &RoamTrail))
+	{
+		LastStimulus = Point;
+		WalkerTarget = EStimulus::Other;
+		SearchRemaining = 2.f;
+	}
+	if (!IsLured() && Hears(Listener(), Point, Reach, &ListenTrail))
+	{
+		LastHeard = Point;
+		InvestigationLeft = 2.f;
 	}
 }
 
@@ -192,11 +252,16 @@ void UTowerEncounter::Plan(FTrail& Trail, FVector From, FVector Goal) const
 	Query.SetAllowPartialPaths(false).SetRequireNavigableEndLocation(true);
 	const FPathFindingResult Path = Nav->FindPathSync(Query);
 	if (!Path.IsSuccessful() || !Path.Path.IsValid() || Path.Path->IsPartial()) return;
+	if (Player->GetRun()->FurnitureRevision != 0)
+	{
+		if (FNavMeshPath* Mesh = Path.Path->CastPath<FNavMeshPath>()) Mesh->OffsetFromCorners(16.f);
+	}
 	for (const FNavPathPoint& Point : Path.Path->GetPathPoints())
 	{
 		const FVector Next(Point.Location.X, Point.Location.Y, 0);
 		if (FVector::Dist2D(From, Next) < .1) continue;
-		if (!Player->GetSight().CanTrace(From, Next))
+		if (!Player->GetSight().CanTrace(From, Next) ||
+			Player->GetRun()->FurnitureBlocks(From, Next, TowerMotion::BodyRadius))
 		{
 			Trail.Points.Reset();
 			return;
@@ -223,7 +288,8 @@ float UTowerEncounter::Advance(AActor* Actor, FTrail& Trail, FVector Goal, float
 		const float StepLength = FMath::Min(Distance - Moved, Remaining);
 		const FVector To = From + (Target - From).GetSafeNormal2D() * StepLength;
 		// A sliding leaf can invalidate the route before Recast has rebuilt its tiles.
-		if (!Player->GetSight().CanTrace(From, To))
+		if (!Player->GetSight().CanTrace(From, To) ||
+			Player->GetRun()->FurnitureBlocks(From, To, TowerMotion::BodyRadius))
 		{
 			Trail.Invalidate();
 			break;
@@ -244,15 +310,7 @@ void UTowerEncounter::Animate(AActor* Actor, FTrail& Trail, float Delta, float S
 	Trail.Retry -= Delta;
 	const bool bVisible = Player->IsPointVisible(Actor->GetActorLocation());
 	if (Actor->IsHidden() == bVisible) Actor->SetActorHiddenInGame(!bVisible);
-	// The hit resolves immediately. Ease only the visible model back to its
-	// new ground point so subsequent commands always use its final position.
-	if (Trail.Recoil > 0.f)
-	{
-		Trail.Recoil = FMath::Max(0.f, Trail.Recoil - Delta * 45.f);
-		const FVector Visual = Actor->GetActorLocation() + Actor->GetActorForwardVector() * FMath::Square(Trail.Recoil);
-		if (!bVisible || Speed > 0.f || !Player->IsPointVisible(Visual)) Trail.Recoil = 0.f;
-	}
-	if (bVisible) Art->Animate(Actor, Elapsed, Speed, Trail.Pulse, FMath::Square(Trail.Recoil));
+	if (bVisible) Art->Animate(Actor, Elapsed, Speed, Trail.Pulse, Pose(Actor));
 }
 
 bool UTowerEncounter::InSight(const AActor* Actor, float Range) const
@@ -289,7 +347,7 @@ bool UTowerEncounter::Hears(AActor* Actor, FVector Point, float Reach, FTrail* D
 	FVector From = Actor->GetActorLocation();
 	const double Gap = FVector::Dist2D(From, Point);
 	if (Gap > Reach) return false;
-	if (Player->GetSight().CanTrace(From, Point)) return true;
+	if (Player->GetSight().CanTrace(From, Point) && !Player->GetRun()->FurnitureBlocks(From, Point, 0.f)) return true;
 
 	// Only a sound event can request a detour. A closed door may block the
 	// path even before the navigation tiles have finished rebuilding.
@@ -324,9 +382,9 @@ void UTowerEncounter::CombatNoise(FVector Point, float Reach, EStimulus Kind, co
 	const FVector WalkerPoint = Source(Walker());
 	const FVector ListenerPoint = Source(Listener());
 	// Keep a ringing lure ahead of incidental movement, even if only one foe heard it.
-	const bool bStep = Kind == EStimulus::Footstep;
+	const bool bTransient = Kind != EStimulus::Distraction;
 	const bool bWalkerLured = WalkerTarget == EStimulus::Distraction && SearchRemaining > 0.f;
-	if (!(bStep && bWalkerLured) && Hears(Walker(), WalkerPoint, Reach))
+	if (!(bTransient && bWalkerLured) && Hears(Walker(), WalkerPoint, Reach))
 	{
 		bWalkerJoined = true;
 		LastStimulus = WalkerPoint;
@@ -334,13 +392,13 @@ void UTowerEncounter::CombatNoise(FVector Point, float Reach, EStimulus Kind, co
 		if (Kind == EStimulus::Distraction) SearchRemaining = SoundRemaining;
 		RoamTrail.Invalidate();
 	}
-	if (!(bStep && IsLured()) && Hears(Listener(), ListenerPoint, Reach))
+	if (!(bTransient && IsLured()) && Hears(Listener(), ListenerPoint, Reach))
 	{
 		bListenerJoined = true;
+		if (Kind == EStimulus::Distraction) bListenerHeardLure = true;
 		LastHeard = ListenerPoint;
 		ListenTrail.Invalidate();
 	}
-	else if (Kind == EStimulus::Distraction && Listener()) SoundRemaining = 0.f;
 	UpdateContact();
 }
 
@@ -418,6 +476,7 @@ AActor* UTowerEncounter::FocusEnemy() const
 
 void UTowerEncounter::Disengage(bool bEscape)
 {
+	CancelCharge();
 	bEscaped = bEscape;
 	bCombat = bEnemyTurn = bOpeningReaction = false;
 	bWalkerJoined = bListenerJoined = bListenerActing = false;
@@ -428,124 +487,65 @@ void UTowerEncounter::Disengage(bool bEscape)
 	ListenTrail.Invalidate();
 }
 
+bool UTowerEncounter::HasMeleeLine(FVector From, FVector To) const
+{
+	if (!Player || !Player->GetSight().CanTrace(From, To) || Player->GetRun()->FurnitureBlocks(From, To, 2.f))
+		return false;
+	// Tall authored furniture may have physical collision without the wall tag.
+	const FVector Chest(0., 0., 108.);
+	const FCollisionQueryParams Query(SCENE_QUERY_STAT(TowerMelee), false, Player->GetPawn());
+	return !GetWorld()->SweepTestByChannel(From + Chest, To + Chest, FQuat::Identity, ECC_Pawn,
+		FCollisionShape::MakeSphere(6.f), Query);
+}
+
+bool UTowerEncounter::ClearMelee(AActor* Actor, float Range) const
+{
+	if (!Actor || Actor->IsHidden() || !Player || !Player->GetPawn()) return false;
+	const FVector Hero = Player->GetNavAgentLocation();
+	const FVector Target = Actor->GetActorLocation();
+	return FVector::DistSquared2D(Hero, Target) <= FMath::Square(Range) &&
+		Player->IsPointVisible(Target) && HasMeleeLine(Hero, Target);
+}
+
 bool UTowerEncounter::CanOpenStrike() const
 {
-	return !bCombat && InSight(Walker(), TowerTactics::MeleeRange)
+	return !IsBusy() && !bCombat && ClearMelee(Walker(), TowerTactics::MeleeRange)
 		&& !InWalkerArc() && !ListenerDetects();
 }
 
 bool UTowerEncounter::CanApproachStrike() const
 {
-	return !bCombat && InSight(Walker(), 800.f)
-		&& FVector::Dist2D(Walker()->GetActorLocation(), Player->GetNavAgentLocation()) > TowerTactics::MeleeRange
+	return !IsBusy() && !bCombat && InSight(Walker(), 800.f)
+		&& !ClearMelee(Walker(), TowerTactics::MeleeRange)
 		&& !InWalkerArc() && !ListenerDetects();
 }
 
 bool UTowerEncounter::CanStrike() const
 {
-	return !bEnemyTurn && (bCombat ? InSight(Walker(), TowerTactics::MeleeRange) : CanOpenStrike());
+	return !IsBusy() && !bEnemyTurn && (bCombat ? ClearMelee(Walker(), TowerTactics::MeleeRange) : CanOpenStrike());
 }
 
 bool UTowerEncounter::CanShove() const
 {
-	return bCombat && !bEnemyTurn && InSight(Walker(), TowerTactics::MeleeRange) && !Walker()->IsHidden();
+	return PreviewShove().bValid;
 }
 
 bool UTowerEncounter::CanFlash() const
 {
-	return !bEnemyTurn && Stunned == 0 && InSight(Walker(), TowerTactics::SightRange);
+	return !IsBusy() && !bEnemyTurn && Stunned == 0 && InSight(Walker(), TowerTactics::SightRange);
 }
 
 bool UTowerEncounter::Strike()
 {
-	if (!CanStrike()) return false;
-	if (!bCombat) EnterCombat(EOpening::FirstStrike);
-	TowerEncounter::Face(Player->GetPawn(), Walker()->GetActorLocation());
-	// Even a killing blow can draw another nearby creature into this fight.
-	CombatNoise(Player->GetNavAgentLocation(), TowerTactics::StrikeNoise);
-	Impact = RoamTrail.Pulse = 1.f;
-	Health -= 20;
-	if (Health <= 0)
-	{
-		Walker()->Destroy();
-		Roamer.Reset();
-		bWalkerJoined = false;
-		Stunned = 0;
-		bDazed = false;
-		if (!bListenerJoined) Disengage(false);
-		else UpdateContact();
-		if (OnNotice) OnNotice(TEXT("배회자가 쓰러졌다."));
-	}
-	else if (OnNotice) OnNotice(TEXT("배회자에게 20 피해를 입혔다."));
-	return true;
-}
-
-bool UTowerEncounter::Shove()
-{
-	if (!CanShove()) return false;
-	const FVector Hero = Player->GetNavAgentLocation();
-	const FVector From = Walker()->GetActorLocation();
-	const FVector Direction = (From - Hero).GetSafeNormal2D();
-	if (Direction.IsNearlyZero()) return false;
-
-	// Display pieces have no collision. Clip the whole segment against the
-	// listener's footprint, including when the far endpoint would be clear.
-	constexpr double Minimum = 20.;
-	double Distance = TowerTactics::ShoveDistance;
-	if (Listener())
-	{
-		const FVector Offset = Listener()->GetActorLocation() - From;
-		const double Ahead = FVector::DotProduct(Direction, Offset);
-		const double SideSquared = Offset.SizeSquared2D() - Ahead * Ahead;
-		constexpr double ClearanceSquared = 90. * 90.;
-		if (Ahead > 0. && SideSquared < ClearanceSquared)
-			Distance = FMath::Min(Distance, Ahead - FMath::Sqrt(ClearanceSquared - SideSquared));
-	}
-	if (Distance < Minimum) return false;
-
-	// Sliding doors move before Recast finishes updating. Sweep a body just
-	// above the floor against the live geometry, including low furniture.
-	const FVector Center = From + FVector(0, 0, 87);
-	const FCollisionQueryParams Params(SCENE_QUERY_STAT(TowerShove), false, Player->GetPawn());
-	FHitResult Hit;
-	if (GetWorld()->SweepSingleByChannel(Hit, Center, Center + Direction * Distance, FQuat::Identity,
-		ECC_Pawn, FCollisionShape::MakeCapsule(36.f, 85.f), Params))
-	{
-		Distance = Hit.Distance - 2.;
-		if (Distance < Minimum) return false;
-	}
-
-	// A path to the far side of an obstruction would allow a detour. Only
-	// accept a straight, continuous stretch of walkable floor.
-	UNavigationSystemV1* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
-	const ANavigationData* Data = Nav ? Nav->GetNavDataForProps(Player->GetNavAgentPropertiesRef(), From) : nullptr;
-	if (!Data) return false;
-	FVector To = From + Direction * Distance;
-	FVector Edge = From;
-	FNavigationRaycastAdditionalResults Result;
-	if (Data->Raycast(From, To, Edge, &Result, Data->GetDefaultQueryFilter(), Player.Get()))
-	{
-		Distance = FMath::Min(Distance, FVector::Dist2D(From, Edge) - 2.);
-		if (Distance < Minimum) return false;
-		To = From + Direction * Distance;
-		if (Data->Raycast(From, To, Edge, &Result, Data->GetDefaultQueryFilter(), Player.Get())) return false;
-	}
-	if (!Result.bIsRayEndInCorridor || !Player->GetSight().CanTrace(From, To) ||
-		!Player->IsPointVisible(To) || !Walker()->SetActorLocation(To)) return false;
-
-	RoamTrail.Invalidate();
-	RoamTrail.Recoil = FMath::Sqrt(float(Distance));
-	Impact = RoamTrail.Pulse = 1.f;
-	TowerEncounter::Face(Player->GetPawn(), To);
-	TowerEncounter::Face(Walker(), Hero);
-	CombatNoise(Hero, TowerTactics::ShoveNoise);
-	if (OnNotice) OnNotice(FString::Printf(TEXT("배회자를 %.1f m 밀어냈다."), Distance / 100.));
+	if (!CanStrike() || (bCombat && Player->GetRun()->AP < TowerTactics::AttackCost)) return false;
+	BeginHit(TowerMotion::EAction::Punch, Walker(), !bCombat);
 	return true;
 }
 
 bool UTowerEncounter::Flash()
 {
 	if (!CanFlash()) return false;
+	CancelCharge();
 	if (!bCombat) EnterCombat(EOpening::Flash);
 	TowerEncounter::Face(Player->GetPawn(), Walker()->GetActorLocation());
 	bWalkerJoined = true;
@@ -564,7 +564,8 @@ int32 UTowerEncounter::EnemyAP() const
 
 void UTowerEncounter::EndTurn()
 {
-	if (!bCombat || bEnemyTurn) return;
+	if (!bCombat || bEnemyTurn || IsBusy()) return;
+	HoveredShove.Reset();
 	Player->CancelMove();
 	UpdateContact();
 	bHiddenWholePhase = !bDetected;
@@ -579,14 +580,36 @@ void UTowerEncounter::BeginEnemyAction(bool bListener)
 	ActionBudget = bListener ? 6.f : (bSkip ? 0.f : (bDazed ? 4.f : 8.f));
 	Stalled = 0.f;
 	Delay = bSkip ? .7f : .3f;
-	if (bListener) ListenTrail.Invalidate();
-	else RoamTrail.Invalidate();
+	if (bListener)
+	{
+		ListenTrail.Invalidate();
+		return;
+	}
+	bNewCooldown = false;
+	RoamTrail.Invalidate();
+	const int32 RiseCost = TowerMotion::StandCost(EnemyAP(), bDown);
+	if (RiseCost > 0)
+	{
+		ActionBudget -= RiseCost;
+		bDown = false;
+		Delay = .5f;
+	}
+	else if (bChargeReady)
+	{
+		BeginCharge();
+	}
+	else if (PrepareCharge())
+	{
+		ActionBudget = 0.f;
+		Delay = .48f;
+	}
 }
 
 void UTowerEncounter::FinishTurn()
 {
 	if (!bListenerActing)
 	{
+		ChargeCooldown = TowerMotion::RemainingCooldown(ChargeCooldown, bNewCooldown);
 		bDazed = Stunned > 0;
 		Stunned = 0;
 		RecoveryTime = bDazed ? 2.f : 0.f;
@@ -622,15 +645,11 @@ float UTowerEncounter::TakeEnemyTurn(float Delta)
 	const bool bListener = bListenerActing;
 	AActor* Actor = bListener ? Listener() : Walker();
 	FTrail& Trail = bListener ? ListenTrail : RoamTrail;
-	const bool bCanHit = bListener ? ListenerDetects() : InSight(Actor, TowerTactics::HitRange);
+	const bool bCanHit = (!bListener || !IsLured()) &&
+		ClearMelee(Actor, bListener ? TowerTactics::ListenerRange : TowerTactics::HitRange);
 	if (bCanHit && EnemyAP() >= int32(HitCost))
 	{
-		Face(Actor, Player->GetNavAgentLocation());
-		ActionBudget = bOpeningReaction ? 0.f : ActionBudget - HitCost;
-		Impact = Trail.Pulse = 1.f;
-		Delay = .55f;
-		CombatNoise(Player->GetNavAgentLocation(), TowerTactics::StrikeNoise);
-		if (OnDamage) OnDamage(bListener ? 26 : 16);
+		BeginHit(bListener ? TowerMotion::EAction::Listener : TowerMotion::EAction::Claw, Actor);
 		return 0.f;
 	}
 
@@ -646,7 +665,10 @@ float UTowerEncounter::TakeEnemyTurn(float Delta)
 
 	const float Pace = bListener ? GuardSpeed : EnemySpeed;
 	float Limit = FMath::Min(Pace * Delta, ActionBudget * 100.f);
-	if (!bListener && InSight(Actor, TowerTactics::PursuitRange))
+	// Sight can pass over a fallen cabinet. Brake for a swing only when
+	// the walker can also reach across the remaining distance.
+	if (!bListener && Gap <= TowerTactics::HitRange + Limit &&
+		InSight(Actor, TowerTactics::PursuitRange) && HasMeleeLine(Actor->GetActorLocation(), Goal))
 		Limit = FMath::Min(Limit, Gap - TowerTactics::HitRange + 1.f);
 	const float Travel = Advance(Actor, Trail, Goal, Limit);
 	ActionBudget -= Travel / 100.f;
@@ -657,6 +679,7 @@ float UTowerEncounter::TakeEnemyTurn(float Delta)
 
 float UTowerEncounter::Patrol(float Delta)
 {
+	if (bDown) return 0.f;
 	if (Stunned > 0 || bDazed)
 	{
 		RecoveryTime -= Delta;
@@ -676,7 +699,7 @@ float UTowerEncounter::Patrol(float Delta)
 	}
 	if (SearchRemaining > 0.f)
 	{
-		SearchRemaining -= Delta;
+		if (WalkerTarget != EStimulus::Distraction) SearchRemaining -= Delta;
 		const float Speed = bDazed ? .3f : .7f;
 		return Advance(Walker(), RoamTrail, LastStimulus, TowerEncounter::EnemySpeed * Speed * Delta, 60.f)
 			> 0.f ? Speed : 0.f;
@@ -696,9 +719,22 @@ float UTowerEncounter::Patrol(float Delta)
 
 float UTowerEncounter::UpdateListener(float Delta)
 {
-	const FVector Goal = IsLured() ? SoundOrigin : Placement->Listener.GetValue().GuardPoint;
+	const FVector Goal = IsLured() ? SoundOrigin :
+		(InvestigationLeft > 0.f ? LastHeard : Placement->Listener.GetValue().GuardPoint);
+	InvestigationLeft = FMath::Max(0.f, InvestigationLeft - Delta);
 	const float Pace = IsLured() ? 1.f : .65f;
 	return Advance(Listener(), ListenTrail, Goal, TowerEncounter::GuardSpeed * Pace * Delta) > 0.f ? Pace : 0.f;
+}
+
+TowerMotion::FPose TowerMotion::FallenPose(float FallenStart, float FallenAge)
+{
+	FPose Body;
+	Body.DeathAlpha = FMath::Clamp(FallenAge / Collapse, 0.f, 1.f);
+	const float Progress = FMath::SmoothStep(0.f, Collapse, FallenAge);
+	Body.Fall = FMath::Lerp(FallenStart, 1.f, Progress);
+	// Start recoil at zero even mid-fall. A grounded walker has no drop left.
+	Body.Flinch = (1.f - FallenStart) * FMath::Max(0.f, FMath::Sin(Progress * UE_PI));
+	return Body;
 }
 
 void UTowerEncounter::Present(float DeltaSeconds, float WalkerSpeed, float ListenerSpeed)
@@ -707,21 +743,51 @@ void UTowerEncounter::Present(float DeltaSeconds, float WalkerSpeed, float Liste
 	Impact = FMath::Max(0.f, Impact - DeltaSeconds * 3.5f);
 	if (Walker()) Animate(Walker(), RoamTrail, DeltaSeconds, WalkerSpeed);
 	if (Listener()) Animate(Listener(), ListenTrail, DeltaSeconds, ListenerSpeed);
+	if (AActor* Corpse = Fallen.Get())
+	{
+		// Continue to obey the current door mask during a transition shot.
+		const bool bVisible = Player->IsPointVisible(Corpse->GetActorLocation());
+		if (Corpse->IsHidden() == bVisible) Corpse->SetActorHiddenInGame(!bVisible);
+		if (bVisible)
+		{
+			const TowerMotion::FPose Body = TowerMotion::FallenPose(FallenStart, FallenAge);
+			Art->Animate(Corpse, Elapsed, 0.f, 0.f, Body);
+		}
+	}
+}
+
+void UTowerEncounter::AdvanceSound(float DeltaSeconds)
+{
+	if (bCombat && !bEnemyTurn) return;
+	SoundRemaining = FMath::Max(0.f, SoundRemaining - DeltaSeconds);
+	if (WalkerTarget == EStimulus::Distraction)
+		SearchRemaining = FMath::Min(SearchRemaining, SoundRemaining);
 }
 
 void UTowerEncounter::Step(float DeltaSeconds)
 {
 	if (!Player || !Player->GetPawn()) return;
-	if (!bCombat)
+	if (!bCombat && !IsBusy())
 	{
 		if (WalkerSees(TowerTactics::SightRange)) EnterCombat(EOpening::Spotted);
 		else if (ListenerDetects()) EnterCombat(EOpening::Listener);
 	}
 
-	// Thinking time, pauses and cinematic transitions cannot drain a lure.
-	if (!bCombat || bEnemyTurn) SoundRemaining = FMath::Max(0.f, SoundRemaining - DeltaSeconds);
-	if (bEnemyTurn && WalkerTarget == EStimulus::Distraction)
-		SearchRemaining = FMath::Max(0.f, SearchRemaining - DeltaSeconds);
+	if (bChargeReady && (!Walker() || !Walker()->GetActorLocation().Equals(ChargeOrigin, .1)))
+		CancelCharge();
+	const bool bLocked = IsBusy();
+	AdvanceFalls(DeltaSeconds);
+	if (bLocked)
+	{
+		AdvanceMotion(DeltaSeconds);
+		if (bCombat && !bHeroDying)
+		{
+			UpdateContact();
+			if (!IsBusy() && !bWalkerJoined && !bListenerJoined) Disengage(false);
+		}
+		Present(DeltaSeconds, Motion.Kind == TowerMotion::EAction::Charge ? 1.f : 0.f);
+		return;
+	}
 	float WalkerSpeed = 0.f, ListenerSpeed = 0.f;
 	if (bCombat)
 	{

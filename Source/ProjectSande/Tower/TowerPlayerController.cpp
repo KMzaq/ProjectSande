@@ -5,6 +5,7 @@
 #include "TowerPhone.h"
 #include "TowerPieces.h"
 #include "TowerTactics.h"
+#include "WorldScanComponent.h"
 
 #include "AITypes.h"
 #include "Camera/CameraActor.h"
@@ -23,6 +24,7 @@
 void TickTowerControlsTest(ATowerPlayerController& PC, float DeltaSeconds);
 void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds);
 void TickTowerRunTest(ATowerPlayerController& PC, float DeltaSeconds);
+void TickTowerOfficeTest(ATowerPlayerController& PC, float DeltaSeconds);
 #endif
 
 namespace
@@ -50,6 +52,7 @@ ATowerPlayerController::ATowerPlayerController()
 	Pieces = CreateDefaultSubobject<UTowerPieces>(TEXT("Pieces"));
 	Encounter = CreateDefaultSubobject<UTowerEncounter>(TEXT("Encounter"));
 	Phone = CreateDefaultSubobject<UTowerPhone>(TEXT("Phone"));
+	WorldScan = CreateDefaultSubobject<UWorldScanComponent>(TEXT("WorldScan"));
 	bShowMouseCursor = true;
 	bAutoManageActiveCameraTarget = false;
 }
@@ -98,6 +101,9 @@ void ATowerPlayerController::BeginPlay()
 		UpdateWalkSpeed();
 		Movement->RotationRate = FRotator(0.f, 700.f, 0.f);
 		Movement->BrakingDecelerationWalking = 2200.f;
+		// Derive the stopping distance from the current walking speed instead of
+		// easing over the last 2 m of every short approach.
+		Movement->ClearFixedBrakingDistance();
 	}
 }
 
@@ -137,6 +143,8 @@ void ATowerPlayerController::SetupInputComponent()
 
 void ATowerPlayerController::PlayerTick(float DeltaTime)
 {
+	// Settle the previous displacement before this tick can cancel or replace a command.
+	if (OrbitCamera && GetPawn() && Run->CanPlay()) Run->TrackMove(DeltaTime);
 	Super::PlayerTick(DeltaTime);
 	if (OrbitCamera && GetPawn())
 	{
@@ -156,7 +164,9 @@ void ATowerPlayerController::PlayerTick(float DeltaTime)
 	static const bool bApartment = FParse::Param(FCommandLine::Get(), TEXT("TowerApartmentTest"));
 	if (bApartment) TickTowerApartmentTest(*this, DeltaTime);
 	static const bool bRun = FParse::Param(FCommandLine::Get(), TEXT("TowerRunTest"));
-	if (bRun) TickTowerRunTest(*this, DeltaTime);
+	static const bool bOffice = FParse::Param(FCommandLine::Get(), TEXT("TowerOfficeTest"));
+	if (bOffice) TickTowerOfficeTest(*this, DeltaTime);
+	else if (bRun) TickTowerRunTest(*this, DeltaTime);
 #endif
 }
 
@@ -248,12 +258,17 @@ void ATowerPlayerController::UpdateOrbit(float DeltaSeconds)
 	if (bFrameTurn)
 	{
 		FVector Desired = FVector::ZeroVector;
-		if (Encounter->EnemyTurn() && !bDragging)
+		if (!bDragging)
 		{
 			if (const AActor* Actor = Encounter->FocusEnemy())
 			{
 				const FVector Gap = Actor->GetActorLocation() - GetNavAgentLocation();
-				Desired = (Gap * .35).GetClampedToMaxSize2D(Arm * .16f);
+				// Long approaches can otherwise put the visible target directly
+				// behind the turn banner. Keep short player moves hero-centred.
+				const double Depth = FMath::Abs(FVector::DotProduct(Gap, FRotator(0., Yaw, 0.).Vector()));
+				const double Weight = Encounter->EnemyTurn() ? .35 :
+					.46 * FMath::SmoothStep(Arm * .16, Arm * .32, Depth);
+				Desired = (Gap * Weight).GetClampedToMaxSize2D(Arm * .175f);
 				Desired.Z = 0.;
 			}
 		}
@@ -340,7 +355,7 @@ void ATowerPlayerController::OnTowerNavGenerated(ANavigationData* NavData)
 uint32 ATowerPlayerController::RouteRevision() const
 {
 	// Door visibility changes immediately, but the navmesh may finish several frames later.
-	return NavRevision + Sight->GetBlockerRevision();
+	return NavRevision + Sight->GetBlockerRevision() + Run->FurnitureRevision;
 }
 
 FNavPathSharedPtr ATowerPlayerController::FindRoute(const FVector& Goal) const
@@ -367,6 +382,15 @@ FNavPathSharedPtr ATowerPlayerController::FindRoute(const FVector& Goal) const
 	if (FNavMeshPath* MeshPath = Result.Path->CastPath<FNavMeshPath>())
 	{
 		MeshPath->OffsetFromCorners(16.f);
+	}
+	if (Run->FurnitureRevision != 0)
+	{
+		FVector From = Start;
+		for (const FNavPathPoint& Node : Result.Path->GetPathPoints())
+		{
+			if (Run->FurnitureBlocks(From, Node.Location, 40.f)) return nullptr;
+			From = Node.Location;
+		}
 	}
 	return Result.Path;
 }
@@ -399,6 +423,7 @@ bool ATowerPlayerController::ClickDoor()
 {
 	const int32 Index = CursorDoor();
 	if (Index == INDEX_NONE) return false;
+	if (Sight->DoorMoving(Index)) return true;
 	if (!Run->PointsFor(1)) return true;
 	if (Sight->ToggleDoor(Index))
 	{
@@ -406,12 +431,17 @@ bool ATowerPlayerController::ClickDoor()
 		Run->DoorAction(Index);
 		return true;
 	}
+	if (Sight->NearestDoor() == Index)
+	{
+		if (Run->Enabled) Run->Notice(TEXT("문턱을 비워야 문을 닫을 수 있다."));
+		return true;
+	}
 	if (Run->InFight())
 	{
 		const float Length = RouteLength(Sight->Approach(Index));
 		if (Length < 0 || !Run->PointsFor(Run->PathCost(Length) + 1)) return true;
 	}
-	if (!MoveToFloor(Sight->Approach(Index))) return false;
+	if (!MoveToFloor(Sight->Approach(Index), 1)) return true;
 	PendingDoor = Index;
 	return true;
 }
@@ -438,7 +468,7 @@ bool ATowerPlayerController::ToggleNearestDoor()
 
 void ATowerPlayerController::Interact()
 {
-	if (!Run->CanWalk()) return;
+	if (!Run->CanWalk() || Run->Target != ETowerItem::None || Run->FixtureAim != INDEX_NONE) return;
 	if (Run->Enabled)
 	{
 		const int32 Near = Run->Nearest();
@@ -454,7 +484,8 @@ void ATowerPlayerController::Interact()
 void ATowerPlayerController::RightClick()
 {
 	if (!Run->CanPlay()) { Run->TogglePause(); return; }
-	if (Run->InTransition()) return;
+	if (Run->InTransition() || Run->Busy()) return;
+	Run->CancelPropAim();
 	Run->Target = ETowerItem::None;
 	CancelMove();
 }
@@ -482,17 +513,41 @@ float ATowerPlayerController::RouteLength(const FVector& Goal) const
 	return Route.IsValid() ? MeasurePath(Route, GetNavAgentLocation()) : -1.f;
 }
 
-bool ATowerPlayerController::MoveToFloor(const FVector& WorldGoal)
+bool ATowerPlayerController::OccupiedGoal(FVector Point) const
+{
+	if (!Run->Enabled) return false;
+	for (const AActor* Actor : {Encounter->Walker(), Encounter->Listener()})
+	{
+		if (Actor && !Actor->IsHidden() && IsPointVisible(Actor->GetActorLocation()) &&
+			FVector::DistSquared2D(Actor->GetActorLocation(), Point) < 90. * 90.) return true;
+	}
+	return false;
+}
+
+bool ATowerPlayerController::MoveToFloor(const FVector& WorldGoal, int32 FollowAP, bool bAttackApproach)
 {
 	if (!Run->CanWalk()) return false;
 	const FNavPathSharedPtr Route = FindRoute(WorldGoal);
 	if (!Route.IsValid() || Route->GetPathPoints().IsEmpty()) return false;
+	if (OccupiedGoal(Route->GetEndLocation())) { Run->Notice(TEXT("이미 자리가 차 있다.")); return false; }
 	const float Length = MeasurePath(Route, GetNavAgentLocation());
-	if (!Run->PointsFor(Run->PathCost(Length))) return false;
+	if (!Run->PointsFor(Run->PathCost(Length) + FollowAP)) return false;
+	if (!bAttackApproach && FollowAP <= 1 && Preview.IsValid() && PreviewGoal.Equals(WorldGoal, 3.) && Run->InFight())
+	{
+		const float Shown = MeasurePath(Preview, GetNavAgentLocation());
+		if (Run->PathCost(Length) != Run->PathCost(Shown) || !Route->GetEndLocation().Equals(Preview->GetEndLocation(), 5.)
+			|| Route->GetPathPoints().Num() != Preview->GetPathPoints().Num() || FMath::Abs(Length - Shown) > 5.f)
+		{
+			Preview = Route;
+			Run->Notice(TEXT("경로가 바뀌었다. 새 비용을 확인하고 다시 선택하자."));
+			return false;
+		}
+	}
 
 	FAIMoveRequest Move(Route->GetEndLocation());
 	Move.SetAllowPartialPath(false);
-	Move.SetAcceptanceRadius(StopRadius);
+	// The outer ring is only 5 cm inside melee range, including the free opener.
+	Move.SetAcceptanceRadius(bAttackApproach ? 3.f : StopRadius);
 	Move.SetReachTestIncludesAgentRadius(false);
 	Move.SetReachTestIncludesGoalRadius(false);
 	PendingDoor = INDEX_NONE;
@@ -503,9 +558,26 @@ bool ATowerPlayerController::MoveToFloor(const FVector& WorldGoal)
 		CancelMove();
 		return true;
 	}
-	if (!PathFollower->RequestMove(Move, Route).IsValid()) return false;
-	Run->BeginMove(Length);
+	// RequestMove caches the braking distance before BeginMove sets StrikeLeg.
+	if (bAttackApproach && !Run->InFight() && GetCharacter())
+		GetCharacter()->GetCharacterMovement()->MaxWalkSpeed = TowerTactics::QuietSpeed;
+	if (!PathFollower->RequestMove(Move, Route).IsValid())
+	{
+		UpdateWalkSpeed();
+		return false;
+	}
+	Run->BeginMove(Length, FollowAP);
 	return true;
+}
+
+void ATowerPlayerController::StopWalkMomentum()
+{
+	// Acceleration-based following can coast even after the request becomes idle.
+	if (ACharacter* Hero = GetCharacter())
+	{
+		Hero->ConsumeMovementInputVector();
+		Hero->GetCharacterMovement()->StopMovementImmediately();
+	}
 }
 
 void ATowerPlayerController::CancelMove()
@@ -513,15 +585,8 @@ void ATowerPlayerController::CancelMove()
 	PendingDoor = INDEX_NONE;
 	Run->CancelPending();
 	if (IsMovingOnPath())
-	{
 		PathFollower->AbortMove(*this, FPathFollowingResultFlags::ForcedScript);
-		// Acceleration-based path following still coasts after an abort.
-		if (ACharacter* Hero = GetCharacter())
-		{
-			Hero->ConsumeMovementInputVector();
-			Hero->GetCharacterMovement()->StopMovementImmediately();
-		}
-	}
+	StopWalkMomentum();
 	Preview.Reset();
 	PreviewDelay = .25f;
 	BlockedFeedback = 0.f;
@@ -541,7 +606,8 @@ void ATowerPlayerController::UpdatePreview(float DeltaSeconds)
 	const bool bOnControl = Run->Enabled && ReadPointer(Cursor) && Run->Buttons.ContainsByPredicate(
 		[&](const FTowerButton& B) { return B.Page == Run->Page && B.Bounds.IsInside(Cursor); });
 	if (bDragging || IsMovingOnPath() || BlockedFeedback > 0.f || !Run->CanWalk()
-		|| bOnControl || Run->Target != ETowerItem::None || Run->Hover != INDEX_NONE || Run->bHoverEnemy)
+		|| bOnControl || Run->Target != ETowerItem::None || Run->FixtureAim != INDEX_NONE ||
+		Run->Hover != INDEX_NONE || Run->bHoverEnemy)
 	{
 		Preview.Reset();
 		return;
@@ -561,7 +627,10 @@ void ATowerPlayerController::UpdatePreview(float DeltaSeconds)
 		LastCommandPointer.Reset();
 	}
 	FVector Point;
-	if (!CursorFloor(Point))
+	const int32 Door = Run->InFight() ? CursorDoor() : INDEX_NONE;
+	if (Door != INDEX_NONE && !Sight->DoorMoving(Door) && Sight->NearestDoor() != Door)
+		Point = Sight->Approach(Door);
+	else if (!CursorFloor(Point))
 	{
 		Preview.Reset();
 		return;
@@ -576,6 +645,18 @@ void ATowerPlayerController::UpdatePreview(float DeltaSeconds)
 	Preview = FindRoute(Point);
 }
 
+FString ATowerPlayerController::MoveFailure() const
+{
+	if (!Run->CanWalk() || IsMovingOnPath() || Run->Target != ETowerItem::None ||
+		Run->FixtureAim != INDEX_NONE || Run->Hover != INDEX_NONE || Run->bHoverEnemy) return {};
+	FVector Point;
+	if (!CursorFloor(Point) || !PreviewGoal.Equals(Point, 3.) || FVector::Dist2D(Point, GetNavAgentLocation()) < 10.) return {};
+	if (!Preview.IsValid() || !Preview->IsValid()) return TEXT("도달할 수 없는 위치");
+	if (OccupiedGoal(Preview->GetEndLocation())) return TEXT("이미 자리가 차 있다.");
+	const int32 Short = Run->PathCost(MeasurePath(Preview, GetNavAgentLocation())) - Run->AP;
+	return Short > 0 ? FString::Printf(TEXT("이동에 %d AP 부족"), Short) : FString();
+}
+
 void ATowerPlayerController::GetDisplayPath(TArray<FVector>& Points) const
 {
 	Points.Reset();
@@ -584,7 +665,7 @@ void ATowerPlayerController::GetDisplayPath(TArray<FVector>& Points) const
 	if (!Route.IsValid() || !Route->IsValid()) return;
 
 	const TArray<FNavPathPoint>& Path = Route->GetPathPoints();
-	const int32 Next = bMoving ? int32(PathFollower->GetNextPathIndex()) : 1;
+	const int32 Next = bMoving ? int32(PathFollower->GetNextPathIndex()) : 0;
 	if (Path.IsValidIndex(Next))
 	{
 		Points.Add(GetNavAgentLocation());
@@ -593,9 +674,10 @@ void ATowerPlayerController::GetDisplayPath(TArray<FVector>& Points) const
 			// The HUD is drawn after the fog. Never outline a detour through a hidden room.
 			const FVector End = Path[Idx].Location;
 			const FVector Start = Points.Last();
+			if (Start.X == End.X && Start.Y == End.Y) continue;
 			// The first segment starts at the eye. Its endpoint's line-of-sight
 			// check covers the whole segment. Keep sampling all detours.
-			const int32 Samples = !Sight->HasFloor() ? 0 : Idx == Next ? 1 :
+			const int32 Samples = !Sight->HasFloor() ? 0 : Points.Num() == 1 ? 1 :
 				FMath::CeilToInt(FVector::Dist2D(Start, End) / 20.);
 			for (int32 I = 1; I <= Samples; ++I)
 			{

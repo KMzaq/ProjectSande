@@ -1,9 +1,11 @@
 # Run from PowerShell with .\ue.ps1 help. No profile or global PATH edits required.
 param(
-    [ValidateSet('help','doctor','generate','check','build','open','play','play-gpt','test','walk-floor','test-controls','test-run','test-combat','test-death','test-local','test-gpt','package','package-team','mcp','tools','skills','log','smoke')]
+    [ValidateSet('help','doctor','generate','check','build','open','play','play-gpt','test','walk-floor','test-controls','test-run','test-combat','test-office','test-death','test-local','test-gpt','package','package-team','mcp','tools','skills','log','smoke')]
     [string]$Action = 'help',
     [string]$Name,
-    [string]$Json = '{}'
+    [string]$Json = '{}',
+    [ValidateSet('Apartment','Backrooms')]
+    [string]$TestMap = 'Apartment'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +24,8 @@ if ($Action -eq 'help') {
 .\ue.cmd test-controls [capture]  Test v0.01 movement on the original controls map
 .\ue.cmd test-run [capture]    Check a complete v0.11 offline run
 .\ue.cmd test-combat [capture] Check tactics, reinforcements and escape offline
+.\ue.cmd test-combat [capture] -TestMap Backrooms   Also supported by test-run and test-death
+.\ue.cmd test-office [capture] Check Backrooms 104 throws, fixtures and restart offline
 .\ue.cmd test-death [capture]  Check failure and the death screen
 .\ue.cmd test-local [capture]  Validate the phone via local Ollama
 .\ue.cmd test-gpt [capture]    Validate the phone via GPT (uses OpenAI API credits)
@@ -142,12 +146,15 @@ switch ($Action) {
         if (Test-Path -LiteralPath $guide -PathType Leaf) { Copy-Item -LiteralPath $guide -Destination "$out\Windows" }
         Write-Output "Tower v0.11  $out\Windows\ProjectSande.exe"
     }
-    { $_ -in 'test', 'test-controls', 'walk-floor', 'test-run', 'test-combat', 'test-death', 'test-local', 'test-gpt' } {
+    { $_ -in 'test', 'test-controls', 'walk-floor', 'test-run', 'test-combat', 'test-office', 'test-death', 'test-local', 'test-gpt' } {
         if ($Name -and $Name -ne 'capture') { throw "Use $Action or $Action capture." }
-        $suite = if ($Action -eq 'test-controls') { 'Controls' } elseif ($Action -in 'test-run','test-combat','test-death','test-local','test-gpt') { 'Run' } else { 'Apartment' }
-        $map = if ($suite -eq 'Controls') { 'Controls' } else { 'Apartment' }
+        $suite = if ($Action -eq 'test-controls') { 'Controls' } elseif ($Action -eq 'test-office') { 'Office' } elseif ($Action -in 'test-run','test-combat','test-death','test-local','test-gpt') { 'Run' } else { 'Apartment' }
+        if ($TestMap -eq 'Backrooms' -and $Action -notin 'test-run','test-death','test-combat','test-office') {
+            throw 'Use -TestMap Backrooms only with an offline run, death or combat test.'
+        }
+        $map = if ($suite -eq 'Controls') { 'Controls' } elseif ($suite -eq 'Office') { 'Backrooms' } else { $TestMap }
         $tag = 'TOWER_' + $suite.ToUpperInvariant() + '_TEST'
-        $run = Join-Path $saved $suite
+        $run = Join-Path $saved $(if ($suite -eq 'Run' -and $map -eq 'Backrooms') { 'RunBackrooms' } else { $suite })
         [void][IO.Directory]::CreateDirectory($run)
         $id = if ($Name) { 'Render' } else { 'Headless' }
         if ($Action -eq 'walk-floor') { $id = "Walk$id" }
@@ -159,6 +166,7 @@ switch ($Action) {
             ('-abslog="{0}"' -f $log), ('-ResultFile="{0}\{1}.json"' -f $run, $id)
         )
         if ($Action -eq 'walk-floor') { $flags += '-TowerWalkFloor' }
+        if ($suite -eq 'Office') { $flags += @('-TowerOffline', '-TowerSeed=103') }
         if ($suite -eq 'Run') {
             $flags += '-TowerSeed=103'
             if ($Action -eq 'test-combat') { $flags += '-TowerCombatTest' }
@@ -173,7 +181,7 @@ switch ($Action) {
         if ($Name) {
             $flags += @('-TowerCapture','-windowed','-ForceRes','-ResX=1600','-ResY=900','-NoScreenMessages')
         } else { $flags += '-NullRHI' }
-        Write-Output "$suite test  $log"
+        Write-Output "$suite test  Lvl_$map  $log"
         if ($Action -eq 'test-gpt') {
             $process = Start-TowerGPT -Executable $cmdEditor -ArgumentList $flags -Hidden
         } else {
@@ -189,6 +197,12 @@ switch ($Action) {
         $result = Get-Content -LiteralPath "$run\$id.json" -Raw | ConvertFrom-Json
         if ($marker.Line -notlike "*$tag PASS*" -or $result.log.errors -gt 0) {
             throw "$suite test failed. See $log"
+        }
+        if ($suite -eq 'Run' -and $marker.Line -notlike "*map=/Game/Tower/Maps/Lvl_$map*") {
+            throw "Missing test result on Lvl_$map. See $log"
+        }
+        if ($suite -eq 'Office' -and $marker.Line -notlike '*map=/Game/Tower/Maps/Lvl_Backrooms fixtures=4 restart=1*') {
+            throw "Missing Backrooms fixture or restart result. See $log"
         }
         if ($Action -eq 'test-combat') {
             $combat = Select-String -LiteralPath $log -SimpleMatch 'TOWER_COMBAT_TEST PASS' | Select-Object -Last 1

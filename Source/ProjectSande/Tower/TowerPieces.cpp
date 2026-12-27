@@ -1,5 +1,6 @@
 #include "TowerPieces.h"
 
+#include "Animation/AnimSequence.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -16,6 +17,7 @@ namespace TowerModel
 	};
 
 	enum EShape { Box, Bevel, Ball, Tube, Cone };
+	static const FVector WalkerHeadRest(22., 1., 69.);
 
 	struct FModel
 	{
@@ -70,7 +72,11 @@ namespace TowerModel
 		void Listener();
 		void Anomaly();
 		void Props();
+		void ItemDetails();
 	};
+
+#include "CombatArt/ItemDetails.inl"
+#include "CombatArt/CreaturePoses.inl"
 
 	void FModel::Walker()
 	{
@@ -89,7 +95,7 @@ namespace TowerModel
 			Part(Torso, Bevel, I % 2 ? "a3512c" : "7a423b", {-15, I * 9., 36 - Drop / 2},
 				{7, 10, Drop}, {-12, 0, -I * 4.});
 		}
-		auto* Face = Pivot(Head, Torso, {22, 1, 69});
+		auto* Face = Pivot(Head, Torso, WalkerHeadRest);
 		Part(Face, Bevel, "Ink", {0, 0, 5}, {27, 26, 33}, {12, 0, 0});
 		Part(Face, Bevel, "Black", {-5, 0, 13}, {27, 30, 18}, {-20, 0, 0});
 		Part(Face, Box, "a3512c", {0, 0, -7}, {28, 29, 6}, {8, 0, 4});
@@ -288,6 +294,21 @@ namespace TowerModel
 			}
 			Part(R, Box, "Paper", {-6, 0, 8}, {8, 21, 2});
 		}
+		else if (Kind == "Scanner")
+		{
+			// Face the scope upward so its sweep is readable from the orbit camera.
+			Part(R, Bevel, "176166", {0, 0, 5}, {35, 27, 10});
+			Part(R, Bevel, "Black", {-13, 0, 5}, {9, 29, 10.5});
+			Part(R, Bevel, "Amber", {-13, -7, 10.5}, {4, 6, 2});
+			for (double Y : {1., 5., 9.})
+				Part(R, Box, "Metal", {-13, Y, 10.5}, {5, 1.5, 1});
+			// Stacked discs form a thin luminous rim with just two meshes.
+			Part(R, Tube, "Mint", {4, 0, 10}, {22, 22, 1});
+			Part(R, Tube, "Ink", {4, 0, 10.6}, {19, 19, 1});
+			Part(R, Box, "Mint", {7, 3, 11.3}, {9, 1.5, .6}, {0, 45, 0});
+			Part(R, Tube, "Mint", {0, 4, 11.3}, {3, 3, .6});
+			Part(R, Tube, "Mint", {6, -5, 11.3}, {2.5, 2.5, .6});
+		}
 		else if (Kind == "Mark")
 		{
 			Part(R, Box, "ChalkWhite", {0, 0, 2}, {51, 6, 1}, {0, 39, 0});
@@ -311,6 +332,7 @@ namespace TowerModel
 			}
 			for (double Z : {3., 133.}) Part(R, Box, "Violet", {0, 0, Z}, {21, 180, 5});
 		}
+		ItemDetails();
 	}
 }
 
@@ -323,6 +345,16 @@ ATowerDisplayPiece::ATowerDisplayPiece()
 
 UTowerPieces::UTowerPieces()
 {
+	// Hard references keep the project's mannequin clips available in cooked games.
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> Punch(
+		TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01.MM_Attack_01"));
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> Hit(
+		TEXT("/Game/Characters/Mannequins/Anims/Rifle/HitReact/MM_HitReact_Front_Hvy_01.MM_HitReact_Front_Hvy_01"));
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> Fall(
+		TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Back_01.MM_Death_Back_01"));
+	AttackClip = Punch.Object;
+	ImpactClip = Hit.Object;
+	DeathClip = Fall.Object;
 	// Keep the five source meshes and apartment paint instances in the cook.
 	for (const TCHAR* Asset : {TEXT("/Engine/BasicShapes/Cube"), TEXT("/Game/LevelPrototyping/Meshes/SM_ChamferCube"),
 		TEXT("/Engine/BasicShapes/Sphere"), TEXT("/Engine/BasicShapes/Cylinder"), TEXT("/Engine/BasicShapes/Cone")})
@@ -374,61 +406,20 @@ AActor* UTowerPieces::Create(FName Kind, FVector Ground, float Yaw)
 	return Actor;
 }
 
-void UTowerPieces::Animate(AActor* Piece, float Seconds, float Speed, float Pulse, float RecoilCm)
+void UTowerPieces::Animate(AActor* Piece, float Seconds, float Speed, float Pulse, const TowerMotion::FPose& Pose)
 {
 	using namespace TowerModel;
 	auto* Actor = Cast<ATowerDisplayPiece>(Piece);
 	if (!IsValid(Actor) || Actor->Joints.IsEmpty()) return;
 	const auto& J = Actor->Joints;
 	const double T = Seconds;
-	const double Breath = FMath::Sin(T * 2.6);
-	const double Tremor = Pulse * FMath::Sin(T * 39.);
 	if (Actor->Kind == "Walker")
-	{
-		const double Cycle = T * 8.;
-		const double Swing = Speed * FMath::Sin(Cycle);
-		const double Height = 85. + Breath - 4 * Swing * Swing - 6 * Pulse;
-		J[Body]->SetRelativeLocationAndRotation({RecoilCm, 0, Height},
-			FRotator(-10 - 4 * Speed - 17 * Pulse + 2 * Breath, -10 * Swing, 5 * Swing + 4 * Tremor));
-		J[Head]->SetRelativeRotation(FRotator(20 + 6 * Breath, 11 * FMath::Sin(1.8 * T), 9 + 12 * Tremor));
-		for (int32 I = 0; I < 2; ++I)
-		{
-			const double Side = I ? 1. : -1.;
-			const double Reach = I ? 8 : -13;
-			J[ArmL + I]->SetRelativeRotation(FRotator(
-				Reach - 28 * Side * Swing + 58 * Pulse + 5 * Breath, 0, -Side * (10 + 8 * Pulse)));
-			J[ElbowL + I]->SetRelativeRotation(FRotator(25 + 9 * Side * Swing + 8 * Tremor, 0, 0));
-
-			// Solve the equal-length upper and lower legs to keep the support foot level.
-			const double Forward = 29 * Side * Swing;
-			const double Lift = 15 * Speed * FMath::Max(0., Side * FMath::Cos(Cycle));
-			const double Drop = Height - 8 - Lift;
-			const double ReachRatio = FMath::Sqrt(Forward * Forward + Drop * Drop) / 86.;
-			const double Bend = FMath::RadiansToDegrees(FMath::Acos(FMath::Min(1., ReachRatio)));
-			const double Thigh = FMath::RadiansToDegrees(FMath::Atan2(Forward, Drop)) + Bend;
-			J[HipL + I]->SetRelativeLocationAndRotation({RecoilCm, 10 * Side, Height}, FRotator(Thigh, 0, 0));
-			J[KneeL + I]->SetRelativeRotation(FRotator(-2 * Bend, 0, 0));
-			J[FootL + I]->SetRelativeRotation(FRotator(2 * Bend - Thigh, 0, 0));
-		}
-	}
+		WalkerPose(J, T, Speed, Pulse, Pose);
 	else if (Actor->Kind == "Listener")
-	{
-		J[Body]->SetRelativeLocationAndRotation({0, 0, 145 + 7 * Breath - 17 * Pulse},
-			FRotator(-5 - 9 * Speed - 15 * Pulse, 4 * Tremor, 4 * FMath::Sin(T)));
-		J[Head]->SetRelativeRotation(FRotator(9 * Breath, 22 * FMath::Sin(T * .9), 11 + 16 * Tremor));
-		J[Crown]->SetRelativeRotation(FRotator(17 * Breath, 63 * T, 28 + 27 * Pulse));
-		J[Orbit]->SetRelativeRotation(FRotator(-21, -42 * T, -32 * Breath));
-		J[Belt]->SetRelativeRotation(FRotator(8, 30 * T, 11 * Breath));
-		J[Belt]->SetRelativeScale3D(FVector(1. + Pulse * .65));
-		for (int32 I = 0; I < 2; ++I)
-		{
-			const double S = I ? 1 : -1;
-			J[ArmL + I]->SetRelativeRotation(FRotator(13 * S * Breath + 70 * Pulse, 0, -S * (23 + 19 * Pulse)));
-			J[ElbowL + I]->SetRelativeRotation(FRotator(26 + 12 * Breath, 0, 17 * S));
-		}
-	}
+		ListenerPose(J, T, Speed, Pulse, Pose);
 	else
 	{
+		const double Breath = FMath::Sin(T * 2.6);
 		J[Body]->SetRelativeLocation({0, 0, 89 + 9 * Breath});
 		J[Crown]->SetRelativeRotation(FRotator(64, 56 * T, 0));
 		J[Orbit]->SetRelativeRotation(FRotator(-47, -37 * T, 18 * Breath));

@@ -1,6 +1,7 @@
 #include "TowerSightComponent.h"
 
 #include "TowerFloor.h"
+#include "WorldScanComponent.h"
 #include "Camera/CameraComponent.h"
 #include "Components/AudioComponent.h"
 #include "Engine/Texture2D.h"
@@ -16,6 +17,7 @@ namespace
 {
 	constexpr int32 Resolution = 768;
 	constexpr double Reach = 214.;
+	constexpr double EntryDepth = 120.; // cm past the room-facing side of the closed panel
 	constexpr float SlideTime = .36f;
 
 	FBox2D Footprint(const AActor* Actor)
@@ -95,6 +97,7 @@ void UTowerSightComponent::InitializeFloor(UCameraComponent* Camera, FVector Loc
 			Door.Portal = Footprint(*It);
 			const int32 Tag = It->Tags.IndexOfByKey(FName(TEXT("TowerDoor"))) + 1;
 			Door.Id = It->Tags.IsValidIndex(Tag) ? It->Tags[Tag].ToString() : FString();
+			Door.RoomIndex = Floor->Space.FindRoom(Door.Id);
 		}
 	}
 	for (int32 Index = 0; Index < Floor->Space.Rooms.Num(); ++Index)
@@ -123,7 +126,11 @@ void UTowerSightComponent::InitializeFloor(UCameraComponent* Camera, FVector Loc
 
 	Eye = FVector2D(Location);
 	Rows.SetNum(Resolution);
-	RebuildBlockers();
+	const int32 StartingRoom = CurrentRoomIndex();
+	VisitedRooms.Reset();
+	if (StartingRoom != INDEX_NONE) VisitedRooms.Add(StartingRoom);
+	bFirstVisitPending = false;
+	RebuildBlockers(StartingRoom);
 	DrawField();
 	if (!FApp::CanEverRender() || !Overlay) return;
 
@@ -171,18 +178,33 @@ void UTowerSightComponent::UpdateSight(FVector Location, float DeltaSeconds)
 		Panel->SetActorHiddenInGame(Door.Amount == 1.f);
 		bDoorsMoved = true;
 	}
-	if (bConnected || bDoorsMoved) RebuildBlockers();
+	// Even a sub-texel step over the threshold must update visibility immediately.
+	const int32 Room = CurrentRoomIndex();
+	const bool bRoomChanged = Room != ViewRoom;
+	if (bRoomChanged)
+	{
+		// Only the pawn crossing a room boundary counts, never the camera, scan or door.
+		bFirstVisitPending = Room != INDEX_NONE && !VisitedRooms.Contains(Room);
+		if (bFirstVisitPending) VisitedRooms.Add(Room);
+	}
+	const bool bViewChanged = bConnected || bDoorsMoved || bRoomChanged;
+	if (bViewChanged) RebuildBlockers(Room);
 	FIntRect MemoryUpdate(Resolution, Resolution, 0, 0);
 	for (TowerSpace::FLink& Link : Links)
 	{
-		const bool bInside = Link.bConnected && CurrentRoomIndex() == Link.RoomIndex;
+		const bool bInside = Link.bConnected && Room == Link.RoomIndex;
 		if (bInside != Link.bShowMemory)
 		{
+			if (!bInside && InteriorScan.IsValid())
+			{
+				InteriorScan->CancelScan();
+				InteriorScan.Reset();
+			}
 			Link.bShowMemory = bInside;
 			MemoryUpdate.Union(InteriorPixels(Link));
 		}
 	}
-	if (bConnected || bDoorsMoved || !Eye.Equals(LastDrawn, 1.5) || MemoryUpdate.Width() > 0)
+	if (bViewChanged || !Eye.Equals(LastDrawn, 1.5) || MemoryUpdate.Width() > 0)
 	{
 		FIntRect Dirty = DrawField();
 		if (MemoryUpdate.Width() > 0) Dirty.Union(MemoryUpdate);
@@ -232,26 +254,46 @@ void UTowerSightComponent::PaintWalls()
 	}
 }
 
-void UTowerSightComponent::RebuildBlockers()
+void UTowerSightComponent::RebuildBlockers(int32 RoomIndex)
 {
-	Blockers.Reset(Walls.Num() + Doors.Num());
+	ViewRoom = RoomIndex;
+	Blockers.Reset(Walls.Num() + 2 * Doors.Num());
 	Blockers.Append(Walls);
 	for (const FDoor& Door : Doors)
 	{
 		if (Door.Amount < 1.f && Door.Panel.IsValid()) Blockers.Add(Footprint(Door.Panel.Get()));
+	}
+	PhysicalCount = Blockers.Num();
+	for (const FDoor& Door : Doors)
+	{
+		if (Door.Amount <= 0.f || Door.RoomIndex == INDEX_NONE || VisitedRooms.Contains(Door.RoomIndex)) continue;
+
+		// A ray may enter the strip but must stop where it leaves it, including
+		// sideways. Keep it fixed to the doorway while the moving panel occludes it.
+		const FVector2D RoomCenter = Floor->Space.Rooms[Door.RoomIndex].Bounds.GetCenter();
+		const FVector2D End(DoorFace(Door.Portal, FVector(RoomCenter, 0.), EntryDepth));
+		const FVector2D Center = Door.Portal.GetCenter();
+		const FVector2D Size = Door.Portal.GetSize();
+		const int32 Axis = Size.X > Size.Y ? 1 : 0;
+		FBox2D Strip = Door.Portal;
+		Strip.Min[Axis] = FMath::Min(Center[Axis], End[Axis]);
+		Strip.Max[Axis] = FMath::Max(Center[Axis], End[Axis]);
+		Blockers.Add(Strip);
 	}
 	++BlockerRevision;
 }
 
 // Slab intersections against the same footprints for clicks and rendering.
 // Include the thickness of the visible wall in the image so its top remains legible.
-double UTowerSightComponent::RayLength(FVector2D Origin, FVector2D Direction, bool bDrawSurface, double StopBefore) const
+double UTowerSightComponent::RayLength(FVector2D Origin, FVector2D Direction, ERay Mode, double StopBefore) const
 {
 	const double InvX = 1. / (Direction.X == 0. ? 1.e-12 : Direction.X);
 	const double InvY = 1. / (Direction.Y == 0. ? 1.e-12 : Direction.Y);
 	double Limit = MaskSpan * 1.5;
-	for (const FBox2D& Box : Blockers)
+	const int32 Count = Mode == ERay::Physical ? PhysicalCount : Blockers.Num();
+	for (int32 Index = 0; Index < Count; ++Index)
 	{
+		const FBox2D& Box = Blockers[Index];
 		const double X1 = (Box.Min.X - Origin.X) * InvX;
 		const double X2 = (Box.Max.X - Origin.X) * InvX;
 		const double Y1 = (Box.Min.Y - Origin.Y) * InvY;
@@ -260,9 +302,9 @@ double UTowerSightComponent::RayLength(FVector2D Origin, FVector2D Direction, bo
 		const double Far = FMath::Min(FMath::Max(X1, X2), FMath::Max(Y1, Y2));
 		if (Near <= Far && Far > 0.)
 		{
-			const double Hit = bDrawSurface ? Far : Near;
+			const double Hit = (Mode == ERay::Surface || Index >= PhysicalCount) ? Far : Near;
 			// Point queries only need one blocker before their endpoint.
-			if (!bDrawSurface && Hit < StopBefore) return Hit;
+			if (Mode != ERay::Surface && Hit < StopBefore) return Hit;
 			Limit = FMath::Min(Limit, Hit);
 		}
 	}
@@ -271,22 +313,26 @@ double UTowerSightComponent::RayLength(FVector2D Origin, FVector2D Direction, bo
 
 bool UTowerSightComponent::CanSee(FVector Point) const
 {
-	if (!HasFloor()) return true;
-	return CanTrace(FVector(Eye, 0.), Point);
+	return ClearSegment(Eye, FVector2D(Point), ERay::Sight);
 }
 
 bool UTowerSightComponent::CanTrace(FVector From, FVector To) const
 {
-	const FVector2D Delta(To - From);
+	return ClearSegment(FVector2D(From), FVector2D(To), ERay::Physical);
+}
+
+bool UTowerSightComponent::ClearSegment(FVector2D From, FVector2D To, ERay Mode) const
+{
+	const FVector2D Delta = To - From;
 	if (!HasFloor() || Delta.IsNearlyZero()) return true;
 	const double Length = Delta.Size();
-	return Length <= RayLength(FVector2D(From), Delta / Length, false, Length);
+	return Length <= RayLength(From, Delta / Length, Mode, Length);
 }
 
 FVector UTowerSightComponent::ClipFloorRay(FVector From, FVector UnitDirection, float Distance) const
 {
 	// End tactical markings just inside the visible face of a wall or sliding door.
-	const double Wall = RayLength(FVector2D(From), FVector2D(UnitDirection), false);
+	const double Wall = RayLength(FVector2D(From), FVector2D(UnitDirection), ERay::Physical);
 	return From + UnitDirection * FMath::Clamp(Wall - 2., 0., double(Distance));
 }
 
@@ -311,6 +357,15 @@ bool UTowerSightComponent::WasSeen(FVector Point) const
 	const FVector2D UV = Texel(FVector2D(Point));
 	const int32 X = FMath::FloorToInt(UV.X), Y = FMath::FloorToInt(UV.Y);
 	return X >= 0 && Y >= 0 && X < Resolution && Y < Resolution && Pixels[Y * Resolution + X].G != 0;
+}
+
+bool UTowerSightComponent::MaskHides(FVector Point) const
+{
+	// R includes the exposed surface of the first wall. A trace to its centre
+	// would incorrectly classify that same wall as hidden by itself.
+	const FVector2D UV = Texel(FVector2D(Point));
+	const int32 X = FMath::FloorToInt(UV.X), Y = FMath::FloorToInt(UV.Y);
+	return X >= 0 && Y >= 0 && X < Resolution && Y < Resolution && Pixels[Y * Resolution + X].R == 0;
 }
 
 FIntRect UTowerSightComponent::DrawField()
@@ -351,7 +406,7 @@ FIntRect UTowerSightComponent::DrawField()
 			if (Index > 0 && Angles[Index] == Angles[Index - 1]) continue;
 			FVector2D Direction;
 			FMath::SinCos(&Direction.Y, &Direction.X, Angles[Index]);
-			End = Texel(Eye + Direction * RayLength(Eye, Direction, true));
+			End = Texel(Eye + Direction * RayLength(Eye, Direction, ERay::Surface));
 		}
 		if (Index == 0) First = End;
 		else
@@ -487,10 +542,18 @@ FVector UTowerSightComponent::Approach(int32 Index) const
 	return FVector(Portal.GetCenter(), 0.) + DoorNormal(Portal, FVector(Eye, 0.)) * 127.;
 }
 
+bool UTowerSightComponent::DoorMoving(int32 Index) const
+{
+	if (!Doors.IsValidIndex(Index)) return false;
+	const FDoor& Door = Doors[Index];
+	return Door.Amount != (Door.bOpening ? 1.f : 0.f);
+}
+
 bool UTowerSightComponent::ToggleDoor(int32 Index)
 {
 	if (!Doors.IsValidIndex(Index)) return false;
 	FDoor& Door = Doors[Index];
+	if (DoorMoving(Index)) return false;
 	if (!Reachable(Door) || FVector2D::Distance(Eye, FVector2D(Door.Center)) > Reach ||
 		(Door.bOpening && InThreshold(Door))) return false;
 	Door.bOpening = !Door.bOpening;
@@ -506,7 +569,7 @@ bool UTowerSightComponent::GetDoorHint(FVector& Anchor, FString& Text) const
 	const FDoor& Door = Doors[Index];
 	Anchor = Door.Center + FVector(0, 0, 110);
 	if (Door.bOpening && InThreshold(Door)) return false;
-	const int32 Room = Floor->Space.FindRoom(Door.Id);
+	const int32 Room = Door.RoomIndex;
 	const FString& Label = Room != INDEX_NONE ? Floor->Space.Rooms[Room].Label : Door.Id;
 	Text = FString::Printf(TEXT("E    %s   %s"), Label.IsEmpty() ? TEXT("문") : *Label, Door.bOpening ? TEXT("닫기") : TEXT("열기"));
 	return true;
@@ -520,6 +583,13 @@ int32 UTowerSightComponent::CurrentRoomIndex() const
 		if (Link.Contains(Eye)) return Link.RoomIndex;
 	}
 	return Floor->Space.FindRoomAt(Eye);
+}
+
+bool UTowerSightComponent::ConsumeFirstVisit()
+{
+	const bool bFirstVisit = bFirstVisitPending;
+	bFirstVisitPending = false;
+	return bFirstVisit;
 }
 
 FString UTowerSightComponent::CurrentRoomId() const

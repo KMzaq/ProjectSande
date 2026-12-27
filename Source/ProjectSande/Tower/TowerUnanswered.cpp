@@ -29,7 +29,7 @@ namespace TowerFloors
 		};
 
 		Floor.Placements = {
-			{S::Crate, {-526,-968,1}, TEXT("Crate"), {I::Lamp,I::Cell}},
+			{S::Crate, {-526,-968,1}, TEXT("Crate"), {I::Lamp,I::Cell,I::Scanner}},
 			{S::Loose, {-865,-1089,2}, NAME_None, {I::Aid}, 200.f},
 			{S::Drawer, {-1065,-1218,1}, TEXT("Cache"), {I::Calm,I::Chalk}},
 			{S::Drawer, {-565,73,1}, TEXT("Cache"), {I::Alarm,I::Memo}},
@@ -39,7 +39,7 @@ namespace TowerFloors
 			{S::Crate, {833,-975,1}, TEXT("Crate"), {I::Aid,I::Cell}, 180.f},
 			{S::Locked, {510,70,1}, TEXT("Cache"), {I::Recorder,I::Calm,I::Cell}, 180.f},
 			{S::Loose, {800,-62,1}, NAME_None, {I::Mirror}, 200.f},
-			{S::Crate, {826,1093,1}, TEXT("Crate"), {I::Recorder,I::Calm}, 180.f},
+			{S::Crate, {826,1093,1}, TEXT("Crate"), {I::Recorder,I::Calm,I::Scanner}, 180.f},
 			{S::Switch, {-115,280,0}, TEXT("Beacon"), {}, 0.f, {100,0,0}},
 			{S::Lift, {-650,-1760,0}},
 			{S::Exit, {432,1760,0}}
@@ -117,6 +117,12 @@ namespace TowerFloors
 		Floor.Space = BackroomsSpace();
 		Floor.Text.Title = TEXT("백룸 1층    /    무응답");
 		Floor.DropZones[3] = FTowerDropZone{{1970,-1245}, {1970,-1245}};
+		Floor.Fixtures = {
+			{TEXT("Copy.CoolerA"), ETowerFixture::Cooler, {480,-1499,0}, {0,1,0}, {380,-1424,0}, TEXT("SM_BR_WaterCooler")},
+			{TEXT("Copy.CoolerB"), ETowerFixture::Cooler, {1308,-1499,0}, {0,1,0}, {1308,-1378,0}, TEXT("SM_BR_WaterCooler")},
+			{TEXT("Copy.Cabinet"), ETowerFixture::Cabinet, {2060,-592,0}, {-1,0,0}, {2060,-713,0}, TEXT("SM_BR_FileCabinet")},
+			{TEXT("Copy.Copier"), ETowerFixture::Copier, {1685,-570,0}, {0,-1,0}, {1685,-684,0}}
+		};
 		return Floor;
 	}
 }

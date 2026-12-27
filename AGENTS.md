@@ -19,6 +19,8 @@ UE 5.9 기반 Win64 C++ 프로젝트다. 자세한 작업 순서는 [프로젝�
 | GPT 전화 대화로 플레이 (외부 전송, 유료) | `.\PlayTowerGPT.cmd` 또는 `.\ue.cmd play-gpt` |
 | 오프라인 회차와 사망 경로 검사 | `.\ue.cmd test-run capture`, `.\ue.cmd test-death capture` |
 | 선제공격, 전술 행동, 소음 참전과 도주 검사 | `.\ue.cmd test-combat capture` (오프라인) |
+| 백룸에서 같은 전투·회차·사망 검사 | `.\ue.cmd test-combat capture -TestMap Backrooms` (`test-run`, `test-death`도 동일) |
+| 백룸 104호 투척·가구·재시작 검사 | `.\ue.cmd test-office capture` (오프라인) |
 | 로컬 Ollama 응답을 사용하는 회차 검사 | `.\ue.cmd test-local capture` |
 | 실제 GPT 응답을 사용하는 회차 검사 (외부 전송, 유료) | `.\ue.cmd test-gpt capture` |
 | Win64 Development 패키징 | `.\ue.cmd package` |
@@ -39,7 +41,9 @@ UE 5.9 기반 Win64 C++ 프로젝트다. 자세한 작업 순서는 [프로젝�
 - 바닥에 마우스를 올려 이동 경로와 거리를 확인한다. 좌클릭은 이동 및 목적지 변경, 우클릭은 정지다. WASD로 카메라를 이동하고 휠 버튼 드래그로 회전한다. 휠은 줌, Space는 캐릭터 추적 복귀, H는 안내 표시 전환이다.
 - `UTowerRun`이 회차와 UI 상태를 관리한다. `TowerInteraction.cpp`에서 물건과 가방을, `TowerEvents.cpp`에서 103호 전화, 청취자, 안내 방송, 106호 잔상을 처리한다. `TowerItems.h`에 물건 10종과 8칸 가방 규칙이 있다.
 - `UTowerEncounter`가 배회자와 청취자의 감지, 소음 참전과 행동 순서를 제어한다. 현재 위치에서 플레이어가 먼저 행동한다. 103호 경고 뒤 재도발 시에는 배회자가 먼저 한 차례 움직일 수 있다. 전환 연출은 Space로 건너뛴다.
-- 매 턴 10 AP다. 보통 걸음은 1m당 1 AP, C로 전환하는 조용한 걸음은 1m당 2 AP이며 총비용을 올림한다. Q 밀치기는 2 AP, G 방어는 3 AP다. V를 누르는 동안 전술 시야에 적의 근접 공격과 감지 범위, 예상 소음 범위가 표시된다. 문 조작 1 AP, 손전등 3 AP, F 근접 공격 4 AP, R 턴 종료다. 미발각 상태의 선제 근접 공격 1회는 무료다. 청취자는 소리로 유인한다. 모든 적의 감지를 연속 두 번의 적 차례 동안 피하면 도주한다. `test-combat`은 `TOWER_COMBAT_TEST PASS`와 `TOWER_RUN_TEST PASS ending=combat`를 남긴다.
+- 매 플레이어 턴에 기본 이동 4m와 6 AP를 받는다. C로 조용한 걸음을 켜면 해당 구간의 거리를 두 배로 환산한다. 턴 누적 거리에서 4m를 뺀 초과분만 1m당 1 AP로 올림한다. AP가 0이어도 남은 기본 이동과 이미 지불한 거리는 쓸 수 있다.
+- 배회자 클릭 또는 F는 접근 후 근접 공격 4 AP다. 미발각 선제공격 1회는 무료다. 피해는 약 0.4초의 접촉 시점에 처리한다. Q 밀치기, G 방어, 가방 투척은 각각 2 AP다. 문 조작과 바닥 물건 줍기는 각각 1 AP, 손전등은 3 AP다. V는 전술 시야, R은 턴 종료다. 청취자는 소리로 유인한다. 모든 적의 감지를 연속 두 번의 적 차례 동안 피하면 도주한다.
+- 두 맵 모두 `test-combat`의 성공 표식은 `TOWER_COMBAT_TEST PASS`와 `TOWER_RUN_TEST PASS ending=combat`다. 실제 맵 경로도 함께 확인한다. 백룸 `test-office`는 `TOWER_OFFICE_TEST PASS`와 백룸 맵 경로, 가구 수, 재시작 여부를 확인한다.
 - `UTowerPhone`은 Enter로 전송하고 Esc로 통화를 종료한다. 상대는 협조하거나 질문을 거절하고 조롱할 수 있다. 재통화 시에도 반응이 이어지며, 대처에 따라 단서나 물건을 받거나 반복 도발로 전투에 돌입할 수 있다.
 - 기본 전화 대화는 Ollama의 `qwen3.5:4b`를 사용한다. `-TowerOffline`은 내장 대사만 사용한다. GPT 실행기는 `%LOCALAPPDATA%\ProjectSande\Private\OpenAI_API_Key.txt`에서 키 한 줄을 읽어 게임 프로세스의 `OPENAI_API_KEY`로 전달한다. 키는 로컬 사용자 폴더에만 두고 소스, 명령줄 인자, 로그, 배포물에 넣지 않는다.
 - `UTowerSightComponent`가 캐릭터 기준 360도 시야와 탐색한 지형을 관리한다. 새 상호작용이나 HUD 표시는 `IsPointVisible`로 검사한다. `WasPointSeen`의 탐색 기록은 해당 플레이 세션에만 유지된다.

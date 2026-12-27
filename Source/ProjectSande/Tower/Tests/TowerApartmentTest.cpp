@@ -21,7 +21,7 @@ namespace TowerApartmentTest
 	enum class EStep
 	{
 		Warmup, Approach, Open, Opening, Enter, Threshold, Crossing, Hall, Close, Closing,
-		Pan, Rotate, Rotated, Recenter, OppositeDoor, OppositeOpening, OppositeRoom, Settle,
+		Pan, Rotate, Rotated, Recenter, OppositeDoor, OppositeOpening, PreviewClosed, PreviewAgain, OppositeRoom, Settle,
 		Walk, Arrive, Interact, Release, WaitForDoor, Finish, Done, Closed104, Reopened104
 	};
 
@@ -80,14 +80,16 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 	const FVector Hall(0, -1040, 0);
 	const FVector Side(0, -640, 0);
 	const FVector OppositeDoor(60, -1040, 0);
-	const FVector OppositeRoom(330, -1040, 0);
+	const FVector OppositeRoom(276, -1040, 0);
+	const FVector BesideEntry(276, -1150, 0);
+	const FVector Inside104(640, -1040, 0);
 	const FVector BeforeLink(1040, -1040, 0);
 	const FVector BeyondLink(1340, -1040, 0);
 	const FVector Deep104(2030, -1040, 0);
 	const FVector Room105(640, 0, 0);
 	static const bool bWalkFloor = FParse::Param(FCommandLine::Get(), TEXT("TowerWalkFloor"));
 	static const bool bCapture = FParse::Param(FCommandLine::Get(), TEXT("TowerCapture"));
-	// Each door interaction is followed by a destination inside that apartment.
+	// Step onto the visible strip just inside each open door before targeting the room.
 	// The hall corners are separate stops because the landings are initially out of sight.
 	static const FStop Route[] = {
 		// Cross the link in a single walk each way and round the opaque divider.
@@ -96,11 +98,11 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 		{{1750, -1040, 0}}, {{1750, -730, 0}}, {{1340, -730, 0}}, {BeyondLink}, {BeforeLink}, {OppositeRoom},
 		{OppositeDoor}, {Hall}, {{0, -1760, 0}}, {{-520, -1760, 0}, EAction::Walk, TEXT("Lift.png")}, {{0, -1760, 0}},
 		{{0, -230, 0}, EAction::Click102},
-		{{-640, 0, 0}}, // 102
-		{{60, 0, 0}, EAction::Open}, {Room105},
+		{{-276, 0, 0}}, {{-640, 0, 0}}, // 102
+		{{60, 0, 0}, EAction::Open}, {{276, 0, 0}}, {Room105},
 		{{0, 0, 0}},
-		{{-60, 1040, 0}, EAction::Open}, {{-640, 1040, 0}, EAction::Walk, TEXT("Room103.png")},
-		{{60, 1040, 0}, EAction::Open}, {{640, 1040, 0}}, // 106
+		{{-60, 1040, 0}, EAction::Open}, {{-276, 1040, 0}}, {{-640, 1040, 0}, EAction::Walk, TEXT("Room103.png")},
+		{{60, 1040, 0}, EAction::Open}, {{276, 1040, 0}}, {{640, 1040, 0}}, // 106
 		{{0, 1040, 0}}, {{0, 1760, 0}}, {{330, 1760, 0}, EAction::Walk, TEXT("Stairs.png")}
 	};
 	// Without a game viewport, walk closer to the same door and use the E key.
@@ -195,7 +197,10 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 		break;
 	case EStep::Hall:
 		if (Run.Age < .6f) break;
-		if (!PC.IsPointVisible(Start) || !PC.IsPointVisible(Side)) return Fail(TEXT("hall sight"));
+		// The spawn counts as a visit even though 101 was never entered from the hall.
+		if (!PC.IsPointVisible(Side) || !PC.IsPointVisible(Start) || !PC.WasPointSeen(Start) ||
+			PC.Sight->ConsumeFirstVisit())
+			return Fail(TEXT("open 101 should retain normal sight from hall"));
 		Run.Capture(TEXT("Hall.png"));
 		Run.Next(EStep::Close);
 		break;
@@ -241,10 +246,30 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 			return Fail(TEXT("opposite door activation"));
 		Run.Next(EStep::OppositeOpening);
 		break;
-	case EStep::OppositeOpening:
+	case EStep::PreviewClosed:
 		if (!DoorSettled()) break;
-		if (!PC.IsPointVisible(OppositeRoom) || !PC.MoveToFloor(OppositeRoom))
-			return Fail(TEXT("opposite room inaccessible"));
+		if (PC.IsPointVisible(OppositeRoom) || !PC.ToggleNearestDoor())
+			return Fail(TEXT("close and reopen unvisited 104"));
+		Run.Next(EStep::PreviewAgain);
+		break;
+	case EStep::OppositeOpening:
+	case EStep::PreviewAgain:
+		if (PC.IsPointVisible(Inside104) || PC.WasPointSeen(Inside104) ||
+			PC.IsPointVisible(BesideEntry) || PC.WasPointSeen(BesideEntry))
+			return Fail(TEXT("104 exposed while the door was sliding"));
+		if (!DoorSettled()) break;
+		if (!PC.IsPointVisible(OppositeRoom) || !PC.WasPointSeen(OppositeRoom) || PC.Sight->ConsumeFirstVisit() ||
+			!PC.GetSight().CanTrace(Position, Inside104) || PC.MoveToFloor(Inside104))
+			return Fail(TEXT("104 door preview exposed the room or hid the entry"));
+		if (Run.Step == EStep::OppositeOpening)
+		{
+			// Seeing the entry and connecting 104 are both distinct from entering it.
+			if (!PC.ToggleNearestDoor()) return Fail(TEXT("close unvisited 104"));
+			Run.Next(EStep::PreviewClosed);
+			break;
+		}
+		Run.Capture(TEXT("Room104Doorway.png"));
+		if (!PC.MoveToFloor(OppositeRoom)) return Fail(TEXT("opposite room inaccessible"));
 		Run.Next(EStep::OppositeRoom);
 		break;
 	case EStep::OppositeRoom:
@@ -254,6 +279,12 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 		break;
 	case EStep::Settle:
 		if (Run.Age < .6f) break;
+		// This walk-through runs without UTowerRun, so it consumes the event itself.
+		if (!PC.Sight->ConsumeFirstVisit() || PC.Sight->ConsumeFirstVisit())
+			return Fail(TEXT("104 should give exactly one first visit"));
+		if (PC.GetSight().CurrentRoomId() != TEXT("104") || !PC.IsPointVisible(Inside104) ||
+			!PC.WasPointSeen(Inside104) || !PC.IsPointVisible(BesideEntry) || !PC.WasPointSeen(BesideEntry))
+			return Fail(TEXT("104 sight not restored after crossing"));
 		if (bWalkFloor)
 		{
 			const auto* Link = PC.GetSight().FindLink(TEXT("104"));
@@ -303,9 +334,10 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 				return Fail(TEXT("104 link side"));
 			if (Stop.Point == OppositeDoor)
 			{
-				if (PC.GetSight().CurrentRoomIndex() != INDEX_NONE || !PC.WasPointSeen(Deep104) ||
+				if (PC.GetSight().CurrentRoomIndex() != INDEX_NONE || !PC.IsPointVisible(Inside104) ||
+					!PC.IsPointVisible(BeyondLink) || !PC.WasPointSeen(Deep104) ||
 					PC.IsPointVisible(Deep104) || PC.MoveToFloor(Deep104))
-					return Fail(TEXT("104 memory or hidden route from hall"));
+					return Fail(TEXT("visited 104 should be visible up to the divider"));
 				Run.Room104 = INDEX_NONE;
 				if (!PC.ToggleNearestDoor()) return Fail(TEXT("close 104 on return"));
 				Run.Next(EStep::Closed104);
@@ -320,7 +352,8 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 		break;
 	case EStep::Closed104:
 		if (!DoorSettled()) break;
-		if (PC.IsPointVisible(OppositeRoom) || PC.MoveToFloor(BeyondLink) || !PC.Sight->OpenRoom(TEXT("104")))
+		if (PC.IsPointVisible(OppositeRoom) || PC.IsPointVisible(Inside104) || !PC.WasPointSeen(Inside104) ||
+			PC.MoveToFloor(BeyondLink) || !PC.Sight->OpenRoom(TEXT("104")))
 			return Fail(TEXT("104 closure or scripted reopen"));
 		Run.Next(EStep::Reopened104);
 		break;
@@ -329,8 +362,10 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 		if (!DoorSettled()) break;
 		const auto* Link = PC.GetSight().FindLink(TEXT("104"));
 		if (!Link || !Link->bConnected || Link->Interior != Run.Interior104 || Link->bShowMemory ||
-			!PC.WasPointSeen(Deep104) || PC.IsPointVisible(Deep104) || !PC.IsPointVisible(BeyondLink))
-			return Fail(TEXT("104 interior persisted across reopen"));
+			!PC.WasPointSeen(Deep104) || PC.IsPointVisible(Deep104) || !PC.IsPointVisible(BeyondLink) ||
+			!PC.IsPointVisible(OppositeRoom) || !PC.IsPointVisible(Inside104) || !PC.WasPointSeen(Inside104))
+			return Fail(TEXT("reopening visited 104 should restore sight up to the divider"));
+		Run.Capture(TEXT("Room104Reopened.png"));
 		AdvanceRoute();
 		break;
 	}
@@ -374,7 +409,9 @@ void TickTowerApartmentTest(ATowerPlayerController& PC, float DeltaSeconds)
 		if (!DoorSettled()) break;
 		if (Stop.Action == EAction::Click102 && FVector::Dist2D(Position, Stop.Point) < 100)
 			return Fail(TEXT("door click skipped approach"));
-		if (!PC.IsPointVisible(Route[Run.Stop + 1].Point)) return Fail(TEXT("room still hidden after interaction"));
+		if (!PC.IsPointVisible(Route[Run.Stop + 1].Point) || PC.IsPointVisible(Route[Run.Stop + 2].Point) ||
+			PC.WasPointSeen(Route[Run.Stop + 2].Point))
+			return Fail(TEXT("open door should reveal only the entry"));
 		AdvanceRoute();
 		break;
 	case EStep::Finish:

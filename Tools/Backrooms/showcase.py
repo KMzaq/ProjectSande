@@ -54,10 +54,11 @@ def lamp(x, y, power, tint, yaw, low):
 
 def exposure(low):
     # A cool fill keeps the carpet visible in the unlit aisles.
-    for yaw, pitch, power in ((-34, -58, 7.8), (146, -36, 3.2)):
+    for yaw, pitch, power, priority in ((-34, -58, 7.8, 1), (146, -36, 3.2, 0)):
         light = spawn(ue.DirectionalLight, (0, 0, 305), 'Soft overhead', 'Lights', yaw, pitch)
         c = light.get_component_by_class(ue.DirectionalLightComponent)
         c.set_mobility(ue.ComponentMobility.MOVABLE)
+        c.set_forward_shading_priority(priority)
         c.set_cast_shadows(power > 4)
         c.set_intensity(power if low else power*.59)
         c.set_light_color(color('e2ebfa'))

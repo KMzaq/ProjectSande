@@ -13,6 +13,7 @@ class UTowerRun;
 class UTowerEncounter;
 class UTowerPieces;
 class UTowerPhone;
+class UWorldScanComponent;
 
 UCLASS()
 class ATowerPlayerController : public APlayerController
@@ -22,7 +23,8 @@ class ATowerPlayerController : public APlayerController
 public:
 	ATowerPlayerController();
 
-	bool MoveToFloor(const FVector& WorldGoal);
+	bool MoveToFloor(const FVector& WorldGoal, int32 FollowAP = 0, bool bAttackApproach = false);
+	FString MoveFailure() const;
 	void CancelMove();
 	bool IsMovingOnPath() const;
 	void GetDisplayPath(TArray<FVector>& Points) const;
@@ -32,6 +34,7 @@ public:
 	bool ToggleNearestDoor();
 	const UTowerSightComponent& GetSight() const { return *Sight; }
 	UTowerRun* GetRun() const { return Run.Get(); }
+	UWorldScanComponent* GetWorldScan() const { return WorldScan.Get(); }
 	float RouteLength(const FVector& Goal) const;
 	bool CursorFloor(FVector& Point) const;
 	int32 CursorDoor() const;
@@ -51,6 +54,8 @@ protected:
 
 private:
 	friend class UTowerRun;
+	bool OccupiedGoal(FVector Point) const;
+	void StopWalkMomentum();
 	UPROPERTY(VisibleAnywhere)
 	TObjectPtr<UTowerRun> Run;
 	UPROPERTY(VisibleAnywhere)
@@ -59,6 +64,8 @@ private:
 	TObjectPtr<UTowerPieces> Pieces;
 	UPROPERTY(VisibleAnywhere)
 	TObjectPtr<UTowerPhone> Phone;
+	UPROPERTY(VisibleAnywhere)
+	TObjectPtr<UWorldScanComponent> WorldScan;
 
 	UPROPERTY(VisibleAnywhere)
 	TObjectPtr<UPathFollowingComponent> PathFollower;
@@ -107,6 +114,7 @@ private:
 	friend void TickTowerControlsTest(ATowerPlayerController&, float);
 	friend void TickTowerApartmentTest(ATowerPlayerController&, float);
 	friend void TickTowerRunTest(ATowerPlayerController&, float);
+	friend void TickTowerOfficeTest(ATowerPlayerController&, float);
 	TOptional<FVector2D> SimulatedPointer;
 	bool bTestTacticalView = false;
 #endif

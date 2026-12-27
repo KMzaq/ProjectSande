@@ -5,8 +5,11 @@
 // Centimetres, shared by action resolution, path pricing and the tactical view.
 namespace TowerTactics
 {
+	inline constexpr int32 PlayerAP = 6;
+	inline constexpr float FreeMove = 400.f;
+	inline constexpr int32 AttackCost = 4;
 	inline constexpr int32 ShoveCost = 2;
-	inline constexpr int32 GuardCost = 3;
+	inline constexpr int32 GuardCost = 2;
 	inline constexpr float ShoveDistance = 200.f;
 	inline constexpr float MeleeRange = 185.f;
 	inline constexpr float HitRange = 155.f;
@@ -28,5 +31,18 @@ namespace TowerTactics
 	inline constexpr float QuietSpeed = 215.f;
 
 	inline constexpr float CmPerAP(bool bSneaking) { return bSneaking ? 50.f : 100.f; }
+	inline constexpr double Rate(bool bQuiet) { return bQuiet ? 2. : 1.; }
+	inline int32 MovePaid(double Weighted)
+	{
+		return FMath::CeilToInt32(FMath::Max(0., Weighted - FreeMove - .01) / 100.);
+	}
+	inline int32 ExtraAP(double Weighted, double Cm, bool bQuiet)
+	{
+		return MovePaid(Weighted + FMath::Max(0., Cm) * Rate(bQuiet)) - MovePaid(Weighted);
+	}
+	inline double WalkLimit(double Weighted, int32 AP, bool bQuiet)
+	{
+		return FMath::Max(0., FreeMove + 100. * (MovePaid(Weighted) + AP) - Weighted) / Rate(bQuiet);
+	}
 	inline constexpr float StepReach(bool bQuiet) { return bQuiet ? QuietStepNoise : StepNoise; }
 }

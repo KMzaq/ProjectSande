@@ -71,18 +71,7 @@ void UTowerRun::StepEvents(float Delta, float Walked)
 				: TEXT("방송이 내 이름을 불렀다. 정신력 -18"), true);
 		}
 	}
-	const bool bTimePasses = !InFight() || Foes()->EnemyTurn();
-	if (bTimePasses) SignalRemaining = FMath::Max(0.f, SignalRemaining - Delta);
-	if (AlarmTime > 0 && bTimePasses)
-	{
-		AlarmTime = FMath::Max(0.f, AlarmTime - Delta);
-		if (Time >= NextChime && AlarmTime > 0)
-		{
-			Sound(3, .5f);
-			NextChime = Time + 2.4f;
-		}
-		if (AlarmTime <= 0 && RingingProp.IsValid()) RingingProp->Destroy();
-	}
+	StepSignals(Delta);
 	if (!bMetListener && Foes()->IsLured() && !Foes()->ExitBlocked())
 	{
 		bMetListener = true;
@@ -99,6 +88,32 @@ void UTowerRun::StepEvents(float Delta, float Walked)
 	UpdateModels();
 }
 
+void UTowerRun::StepSignals(float Delta)
+{
+	Foes()->AdvanceSound(Delta);
+	const bool bTimePasses = !InFight() || Foes()->EnemyTurn();
+	if (bTimePasses) SignalRemaining = FMath::Max(0.f, SignalRemaining - Delta);
+	if (AlarmTime > 0 && bTimePasses)
+	{
+		AlarmTime = FMath::Max(0.f, AlarmTime - Delta);
+		if (Time >= NextChime && AlarmTime > 0)
+		{
+			if (CopierSpot != INDEX_NONE) CopierPulse();
+			else
+			{
+				Sound(3, .5f);
+				NextChime = Time + 2.4f;
+			}
+		}
+		if (AlarmTime <= 0)
+		{
+			if (RingingProp.IsValid()) RingingProp->Destroy();
+			CopierEffect(CopierSpot, false);
+			CopierSpot = INDEX_NONE;
+		}
+	}
+}
+
 void UTowerRun::UpdateModels()
 {
 	if (RingingProp.IsValid()) RingingProp->SetActorHiddenInGame(!PC->IsPointVisible(AlarmPoint));
@@ -112,17 +127,24 @@ void UTowerRun::UpdateModels()
 	}
 }
 
-void UTowerRun::Noise(FVector Point, float Seconds, ETowerItem Kind)
+void UTowerRun::Noise(FVector Point, float Seconds, ETowerItem Kind, int32 CopierId, AActor* Existing)
 {
 	if (RingingProp.IsValid()) RingingProp->Destroy();
+	CopierEffect(CopierSpot, false);
+	CopierSpot = CopierId;
+	CopierEffect(CopierSpot, true);
+	SignalRemaining = (Kind == ETowerItem::None && CopierId == INDEX_NONE) ? Seconds : 0.f;
 	AlarmPoint = Point;
 	AlarmTime = Seconds;
 	NextChime = Time + 1.8f;
-	if (Kind != ETowerItem::None)
+	if (Existing) RingingProp = Existing;
+	else if (Kind != ETowerItem::None)
 		RingingProp = PC->Pieces->Create(FName(TowerItems::Info(Kind).Kind), Point, 200.f);
 	Foes()->Noise(Point, Seconds);
-	Sound(Kind == ETowerItem::Recorder ? 6 : 3);
-	Notice(Kind == ETowerItem::Recorder ? TEXT("녹음된 발소리가 들린다.") :
+	if (CopierId != INDEX_NONE) CopierPulse();
+	else Sound(Kind == ETowerItem::Recorder ? 6 : 3);
+	Notice(CopierId != INDEX_NONE ? TEXT("복사기가 종이를 내보내기 시작했다.") :
+		Kind == ETowerItem::Recorder ? TEXT("녹음된 발소리가 들린다.") :
 		Kind == ETowerItem::Alarm ? TEXT("알람시계가 울리기 시작했다.") : *GetFloor().Text.Bell);
 }
 
